@@ -1,0 +1,32 @@
+[project]
+name = "atelier"
+version = "0.1.0"
+description = "L'Atelier de commandes de la Forge : d'une commande à une branche livrée, sous les ordres de Massi"
+readme = "README.md"
+authors = [
+    { name = "Massinissa Bencherif", email = "167068294+massinissabencherif@users.noreply.github.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "archives",
+    "enclume",
+]
+
+[project.scripts]
+atelier = "atelier.__main__:main"
+
+[tool.uv.sources]
+archives = { path = "../archives", editable = false }
+enclume = { path = "../enclume", editable = true }
+
+[build-system]
+requires = ["uv_build>=0.13.15,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
