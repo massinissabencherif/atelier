@@ -52,7 +52,7 @@ def _vigie_payload(pct_antigravity: float, pct_codex: float) -> dict[str, Any]:
 
 class TestExtractionQuotas:
     def test_exemple_reel_vigie(self) -> None:
-        exemple_path = Path(".equipe/sources/vigie-usage-exemple.json")
+        exemple_path = Path(__file__).parent / "fixtures" / "vigie-usage.json"
         donnees = json.loads(exemple_path.read_text(encoding="utf-8"))
         assert extraire_pourcentage_5h(donnees, "codex") == 27.0
         assert extraire_pourcentage_5h(donnees, "antigravity") == 56.0
