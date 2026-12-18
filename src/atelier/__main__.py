@@ -1,0 +1,259 @@
+"""Interface en ligne de commande `atelier` (sortie lisible en français et --json pour le Trône)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+from atelier.config import charger_config
+from atelier.erreurs import ErreurAtelier
+from atelier.noyau import (
+    abandonner,
+    accepter,
+    attendre_etape,
+    commander,
+    corriger_spec,
+    etat,
+    reessayer,
+    renvoyer,
+    reprendre,
+    valider_spec,
+)
+
+SCHEMA_API_VERSION = 1
+
+
+def _construire_parseur() -> argparse.ArgumentParser:
+    commun_sous = argparse.ArgumentParser(add_help=False)
+    commun_sous.add_argument(
+        "--json",
+        dest="format_json_sous",
+        action="store_true",
+        default=False,
+        help="Afficher la réponse en JSON structuré (contrat API du Trône)",
+    )
+    commun_sous.add_argument(
+        "--config",
+        dest="chemin_config_sous",
+        type=Path,
+        default=None,
+        help="Chemin vers config.toml (prioritaire sur ATELIER_CONFIG)",
+    )
+
+    parseur = argparse.ArgumentParser(
+        prog="atelier",
+        description="L'Atelier de commandes de la Forge",
+    )
+    parseur.add_argument(
+        "--json",
+        dest="format_json_global",
+        action="store_true",
+        default=False,
+        help="Afficher la réponse en JSON structuré (contrat API du Trône)",
+    )
+    parseur.add_argument(
+        "--config",
+        dest="chemin_config_global",
+        type=Path,
+        default=None,
+        help="Chemin vers config.toml (prioritaire sur ATELIER_CONFIG)",
+    )
+
+    sous = parseur.add_subparsers(dest="sous_commande", required=True)
+
+    p_cmd = sous.add_parser("commander", parents=[commun_sous], help="Passer une nouvelle commande")
+    p_cmd.add_argument("--depot", required=True, help="Nom du dépôt déclaré")
+    p_cmd.add_argument("--titre", required=True, help="Titre court de la commande")
+    source = p_cmd.add_mutually_exclusive_group(required=True)
+    source.add_argument("--texte", help="Texte de la demande")
+    source.add_argument("--idee", help="Identifiant d'une idée dans la boîte à idées du Trône")
+    p_cmd.add_argument("--rapide", action="store_true", help="Utiliser la voie rapide (1 tâche)")
+    p_cmd.add_argument("--cle-idempotence", default=None, help="Clé d'idempotence facultative")
+    p_cmd.add_argument(
+        "--attendre",
+        action="store_true",
+        help="Attendre la fin de l'étape d'architecte avant de rendre la main",
+    )
+
+    p_etat = sous.add_parser("etat", parents=[commun_sous], help="Consulter l'état des commandes")
+    p_etat.add_argument("id", nargs="?", default=None, help="Identifiant d'une commande")
+
+    p_val = sous.add_parser("valider-spec", parents=[commun_sous], help="Valider une spécification proposée")
+    p_val.add_argument("id", help="Identifiant de la commande")
+    p_val.add_argument("--revision", type=int, default=None)
+    p_val.add_argument("--cle-idempotence", default=None)
+
+    p_corr = sous.add_parser("corriger-spec", parents=[commun_sous], help="Demander une correction de spec")
+    p_corr.add_argument("id", help="Identifiant de la commande")
+    p_corr.add_argument("--remarque", required=True, help="Remarque de Massi pour l'architecte")
+    p_corr.add_argument("--revision", type=int, default=None)
+    p_corr.add_argument("--cle-idempotence", default=None)
+    p_corr.add_argument("--attendre", action="store_true")
+
+    p_ab = sous.add_parser("abandonner", parents=[commun_sous], help="Abandonner une commande")
+    p_ab.add_argument("id", help="Identifiant de la commande")
+    p_ab.add_argument("--motif", default=None)
+    p_ab.add_argument("--revision", type=int, default=None)
+    p_ab.add_argument("--cle-idempotence", default=None)
+
+    p_re = sous.add_parser("reessayer", parents=[commun_sous], help="Réessayer après un échec")
+    p_re.add_argument("id", help="Identifiant de la commande")
+    p_re.add_argument("--revision", type=int, default=None)
+    p_re.add_argument("--cle-idempotence", default=None)
+    p_re.add_argument("--attendre", action="store_true")
+
+    p_rep = sous.add_parser("reprendre", parents=[commun_sous], help="Reprendre une commande interrompue")
+    p_rep.add_argument("id", help="Identifiant de la commande")
+    p_rep.add_argument("--revision", type=int, default=None)
+    p_rep.add_argument("--cle-idempotence", default=None)
+    p_rep.add_argument("--attendre", action="store_true")
+
+    p_acc = sous.add_parser("accepter", parents=[commun_sous], help="Accepter une commande livrée (livraison 3)")
+    p_acc.add_argument("id", help="Identifiant de la commande")
+
+    p_renv = sous.add_parser("renvoyer", parents=[commun_sous], help="Renvoyer une commande livrée (livraison 3)")
+    p_renv.add_argument("id", help="Identifiant de la commande")
+    p_renv.add_argument("--remarque", required=True)
+
+    return parseur
+
+
+def _afficher_commande_lisible(cmd: dict[str, Any]) -> str:
+    lignes = [
+        f"Commande : {cmd['id']}",
+        f"Titre    : {cmd['titre']}",
+        f"Dépôt    : {cmd['depot']}",
+        f"État     : {cmd['etat']} (révision {cmd['revision']})",
+        f"Voie     : {cmd['voie']}",
+    ]
+    if cmd.get("bascule_voie_normale"):
+        lignes.append(f"Alerte   : basculée en voie normale ({cmd.get('motif_bascule')})")
+    if cmd.get("spec_resume"):
+        lignes.append(f"Résumé   : {cmd['spec_resume']}")
+    if cmd.get("motif_echec"):
+        lignes.append(f"Échec    : {cmd['motif_echec']}")
+    if cmd.get("etape_interrompue"):
+        lignes.append(f"Interr.  : étape {cmd['etape_interrompue']}")
+    if cmd.get("motif_abandon"):
+        lignes.append(f"Abandon  : {cmd['motif_abandon']}")
+    return "\n".join(lignes)
+
+
+def _afficher_liste_lisible(commandes: list[dict[str, Any]]) -> str:
+    if not commandes:
+        return "Aucune commande enregistrée."
+    lignes = [f"{len(commandes)} commande(s) :"]
+    for c in commandes:
+        lignes.append(
+            f"- {c['id']} | {c['depot']} | {c['etat']} (r{c['revision']}) | {c['titre']}"
+        )
+    return "\n".join(lignes)
+
+
+def _imprimer_json(charge: dict[str, Any]) -> None:
+    print(json.dumps(charge, ensure_ascii=False, indent=2, sort_keys=True))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parseur = _construire_parseur()
+    args = parseur.parse_args(argv)
+    format_json = bool(args.format_json_global or args.format_json_sous)
+    chemin_config = args.chemin_config_sous or args.chemin_config_global
+
+    try:
+        cfg = charger_config(chemin_config)
+        sc = args.sous_commande
+        resultat: Any
+
+        if sc == "commander":
+            resultat = commander(
+                args.depot,
+                args.titre,
+                texte=args.texte,
+                idee=args.idee,
+                rapide=args.rapide,
+                config=cfg,
+                cle_idempotence=args.cle_idempotence,
+            )
+            if args.attendre:
+                resultat = attendre_etape(resultat["id"], config=cfg)
+        elif sc == "etat":
+            resultat = etat(args.id, config=cfg)
+        elif sc == "valider-spec":
+            resultat = valider_spec(
+                args.id,
+                config=cfg,
+                revision=args.revision,
+                cle_idempotence=args.cle_idempotence,
+            )
+        elif sc == "corriger-spec":
+            resultat = corriger_spec(
+                args.id,
+                args.remarque,
+                config=cfg,
+                revision=args.revision,
+                cle_idempotence=args.cle_idempotence,
+            )
+            if args.attendre:
+                resultat = attendre_etape(resultat["id"], config=cfg)
+        elif sc == "abandonner":
+            resultat = abandonner(
+                args.id,
+                motif=args.motif,
+                config=cfg,
+                revision=args.revision,
+                cle_idempotence=args.cle_idempotence,
+            )
+        elif sc == "reessayer":
+            resultat = reessayer(
+                args.id,
+                config=cfg,
+                revision=args.revision,
+                cle_idempotence=args.cle_idempotence,
+            )
+            if args.attendre:
+                resultat = attendre_etape(resultat["id"], config=cfg)
+        elif sc == "reprendre":
+            resultat = reprendre(
+                args.id,
+                config=cfg,
+                revision=args.revision,
+                cle_idempotence=args.cle_idempotence,
+            )
+            if args.attendre:
+                resultat = attendre_etape(resultat["id"], config=cfg)
+        elif sc == "accepter":
+            resultat = accepter(args.id, config=cfg)
+        elif sc == "renvoyer":
+            resultat = renvoyer(args.id, args.remarque, config=cfg)
+        else:
+            parseur.error(f"Sous-commande inconnue : {sc}")
+            return 2
+
+        if format_json:
+            _imprimer_json({"schema_version": SCHEMA_API_VERSION, "ok": True, "donnees": resultat})
+        elif isinstance(resultat, list):
+            print(_afficher_liste_lisible(resultat))
+        else:
+            print(_afficher_commande_lisible(resultat))
+        return 0
+
+    except ErreurAtelier as exc:
+        if format_json:
+            _imprimer_json(
+                {
+                    "schema_version": SCHEMA_API_VERSION,
+                    "ok": False,
+                    "erreur": exc.en_dict(),
+                }
+            )
+        else:
+            print(f"Erreur [{exc.code}] : {exc.message}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
