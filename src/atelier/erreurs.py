@@ -68,3 +68,19 @@ class DemandeInvalide(ErreurAtelier):
 
 class NonImplemente(ErreurAtelier):
     code_par_defaut = "NON_IMPLEMENTE"
+
+
+class ErreurQuotas(ErreurAtelier):
+    code_par_defaut = "ERREUR_QUOTAS"
+
+
+class ErreurBranche(ErreurAtelier):
+    code_par_defaut = "ERREUR_BRANCHE"
+
+
+class ErreurDelegation(ErreurAtelier):
+    code_par_defaut = "ERREUR_DELEGATION"
+
+
+class ErreurVerification(ErreurAtelier):
+    code_par_defaut = "ERREUR_VERIFICATION"

@@ -17,6 +17,7 @@ from atelier.noyau import (
     commander,
     corriger_spec,
     etat,
+    lancer_fabrication,
     reessayer,
     renvoyer,
     reprendre,
@@ -111,12 +112,20 @@ def _construire_parseur() -> argparse.ArgumentParser:
     p_rep.add_argument("--cle-idempotence", default=None)
     p_rep.add_argument("--attendre", action="store_true")
 
+    p_fab = sous.add_parser("fabriquer", parents=[commun_sous], help="Lancer la fabrication d'une commande en attente")
+    p_fab.add_argument("id", help="Identifiant de la commande")
+    p_fab.add_argument("--revision", type=int, default=None)
+    p_fab.add_argument("--cle-idempotence", default=None)
+    p_fab.add_argument("--attendre", action="store_true")
+
     p_acc = sous.add_parser("accepter", parents=[commun_sous], help="Accepter une commande livrée (livraison 3)")
     p_acc.add_argument("id", help="Identifiant de la commande")
 
-    p_renv = sous.add_parser("renvoyer", parents=[commun_sous], help="Renvoyer une commande livrée (livraison 3)")
+    p_renv = sous.add_parser("renvoyer", parents=[commun_sous], help="Renvoyer une commande livrée (passe N+1)")
     p_renv.add_argument("id", help="Identifiant de la commande")
     p_renv.add_argument("--remarque", required=True)
+    p_renv.add_argument("--revision", type=int, default=None)
+    p_renv.add_argument("--cle-idempotence", default=None)
 
     return parseur
 
@@ -129,8 +138,16 @@ def _afficher_commande_lisible(cmd: dict[str, Any]) -> str:
         f"État     : {cmd['etat']} (révision {cmd['revision']})",
         f"Voie     : {cmd['voie']}",
     ]
+    if cmd.get("branche"):
+        lignes.append(f"Branche  : {cmd['branche']}")
+    if cmd.get("head_sha"):
+        lignes.append(f"Head SHA : {cmd['head_sha']}")
+    if cmd.get("passes_count"):
+        lignes.append(f"Passes   : {cmd['passes_count']}")
     if cmd.get("bascule_voie_normale"):
         lignes.append(f"Alerte   : basculée en voie normale ({cmd.get('motif_bascule')})")
+    if cmd.get("motif_attente"):
+        lignes.append(f"Attente  : {cmd['motif_attente']}")
     if cmd.get("spec_resume"):
         lignes.append(f"Résumé   : {cmd['spec_resume']}")
     if cmd.get("motif_echec"):
@@ -225,10 +242,25 @@ def main(argv: list[str] | None = None) -> int:
             )
             if args.attendre:
                 resultat = attendre_etape(resultat["id"], config=cfg)
+        elif sc == "fabriquer":
+            resultat = lancer_fabrication(
+                args.id,
+                config=cfg,
+                revision=args.revision,
+                cle_idempotence=args.cle_idempotence,
+            )
+            if args.attendre:
+                resultat = attendre_etape(resultat["id"], config=cfg)
         elif sc == "accepter":
             resultat = accepter(args.id, config=cfg)
         elif sc == "renvoyer":
-            resultat = renvoyer(args.id, args.remarque, config=cfg)
+            resultat = renvoyer(
+                args.id,
+                args.remarque,
+                config=cfg,
+                revision=args.revision,
+                cle_idempotence=args.cle_idempotence,
+            )
         else:
             parseur.error(f"Sous-commande inconnue : {sc}")
             return 2

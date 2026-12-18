@@ -73,6 +73,7 @@ TRANSITIONS: dict[Etat, frozenset[Etat]] = {
     Etat.EN_FABRICATION: frozenset(
         {
             Etat.VERIFICATION,
+            Etat.EN_ATTENTE,  # quota dépassé ou Vigie injoignable avant une délégation
             Etat.ECHEC,
             Etat.INTERROMPUE,
             Etat.ANNULATION_DEMANDEE,

@@ -276,14 +276,8 @@ class TestBailExpireRepriseAbandonEtStubs:
         with pytest.raises(TransitionInterdite):
             valider_spec(cmd["id"], config=cfg)
 
-    def test_points_entree_livraisons_2_et_3_levent_non_implemente(self, env_atelier: dict[str, Any]) -> None:
+    def test_point_entree_livraison_3_leve_non_implemente(self, env_atelier: dict[str, Any]) -> None:
         cfg = env_atelier["config"]
         with pytest.raises(NonImplemente) as exc1:
-            lancer_fabrication("cmd-x", config=cfg)
-        assert exc1.value.code == "NON_IMPLEMENTE"
-        with pytest.raises(NonImplemente):
-            verifier_commande("cmd-x", config=cfg)
-        with pytest.raises(NonImplemente):
             accepter("cmd-x", config=cfg)
-        with pytest.raises(NonImplemente):
-            renvoyer("cmd-x", "À revoir", config=cfg)
+        assert exc1.value.code == "NON_IMPLEMENTE"

@@ -213,7 +213,13 @@ class TestEtats:
             Etat.SPEC_PROPOSEE: frozenset({Etat.SPEC_EN_COURS, Etat.EN_ATTENTE, Etat.ABANDONNEE}),
             Etat.EN_ATTENTE: frozenset({Etat.EN_FABRICATION, Etat.ABANDONNEE}),
             Etat.EN_FABRICATION: frozenset(
-                {Etat.VERIFICATION, Etat.ECHEC, Etat.INTERROMPUE, Etat.ANNULATION_DEMANDEE}
+                {
+                    Etat.VERIFICATION,
+                    Etat.EN_ATTENTE,
+                    Etat.ECHEC,
+                    Etat.INTERROMPUE,
+                    Etat.ANNULATION_DEMANDEE,
+                }
             ),
             Etat.ANNULATION_DEMANDEE: frozenset({Etat.ABANDONNEE}),
             Etat.VERIFICATION: frozenset(

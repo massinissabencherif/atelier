@@ -37,6 +37,12 @@ def horodatage_iso(moment: datetime | None = None) -> str:
     return dt.isoformat(timespec="seconds")
 
 
+def horodatage_precise_iso(moment: datetime | None = None) -> str:
+    """Horodatage ISO à la milliseconde (évite la troncature d'une seconde sur les TTL courts)."""
+    dt = moment if moment is not None else maintenant_paris()
+    return dt.isoformat(timespec="milliseconds")
+
+
 def cle_idempotence_action(commande_id: str, revision: int, action: str) -> str:
     """Construit la clé d'idempotence canonique <id>:<révision>:<action>."""
     return f"{commande_id}:{revision}:{action}"
@@ -413,7 +419,7 @@ def _ecrire_bail_demarrage_verrouille(
         "jeton": jeton,
         "acquis_le": horodatage_iso(moment),
         "renouvele_le": horodatage_iso(moment),
-        "expire_le": horodatage_iso(moment + timedelta(seconds=delai_grace_s)),
+        "expire_le": horodatage_precise_iso(moment + timedelta(seconds=delai_grace_s)),
     }
     ecrire_json_atomique(dossier / "bail.json", bail)
     return bail
@@ -465,9 +471,13 @@ def creer_commande(
             "base_sha": base_sha,
             "head_sha": None,
             "merge_sha": None,
+            "branche": None,
             "passes_count": 0,
             "idee_id": idee_id,
             "remarques": [],
+            "remarques_renvoi": [],
+            "renvoi_en_attente": None,
+            "regressions_apres_acceptation": [],
             "etape_interrompue": None,
             "etape_echec": None,
             "motif_echec": None,
@@ -761,7 +771,9 @@ def _transitionner_verrouille(
     elif bail_courant is not None and renouveler_bail_duree_s is not None:
         bail_courant["etape"] = etat_cible.value
         bail_courant["renouvele_le"] = maintenant
-        bail_courant["expire_le"] = horodatage_iso(moment + timedelta(seconds=renouveler_bail_duree_s))
+        bail_courant["expire_le"] = horodatage_precise_iso(
+            moment + timedelta(seconds=renouveler_bail_duree_s)
+        )
         ecrire_json_atomique(dossier / "bail.json", bail_courant)
 
     # 4. Publication atomique de l'état (point de commit)
@@ -1056,7 +1068,7 @@ def acquerir_bail(
             "jeton": jeton or secrets.token_hex(16),
             "acquis_le": horodatage_iso(moment),
             "renouvele_le": horodatage_iso(moment),
-            "expire_le": horodatage_iso(moment + timedelta(seconds=duree_s)),
+            "expire_le": horodatage_precise_iso(moment + timedelta(seconds=duree_s)),
         }
         ecrire_json_atomique(dossier / "bail.json", bail)
         return bail
@@ -1090,7 +1102,7 @@ def activer_bail(
         bail["pid"] = pid
         bail["heure_depart_processus"] = depart_eff
         bail["renouvele_le"] = horodatage_iso(moment)
-        bail["expire_le"] = horodatage_iso(moment + timedelta(seconds=duree_s))
+        bail["expire_le"] = horodatage_precise_iso(moment + timedelta(seconds=duree_s))
         if etape is not None:
             bail["etape"] = etape.value if isinstance(etape, Etat) else str(etape)
         ecrire_json_atomique(dossier / "bail.json", bail)
@@ -1136,7 +1148,7 @@ def renouveler_bail(
             return False
 
         bail["renouvele_le"] = horodatage_iso(moment)
-        bail["expire_le"] = horodatage_iso(moment + timedelta(seconds=duree_s))
+        bail["expire_le"] = horodatage_precise_iso(moment + timedelta(seconds=duree_s))
         if etape is not None:
             bail["etape"] = etape.value if isinstance(etape, Etat) else str(etape)
         ecrire_json_atomique(dossier / "bail.json", bail)

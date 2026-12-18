@@ -12,21 +12,31 @@ import sys
 import threading
 import time
 import unicodedata
+from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
-from atelier.architecte import rediger_plan, rediger_spec
+from atelier.architecte import rediger_livraison, rediger_plan, rediger_spec
 from atelier.config import Config, DepotDeclare, charger_config
 from atelier.erreurs import (
     BailPerdu,
     ConfigurationInvalide,
     DemandeInvalide,
     ErreurAtelier,
+    ErreurVerification,
     NonImplemente,
     TransitionInterdite,
 )
 from atelier.etats import ETATS_ACTIFS, Etat
+from atelier.fabrication import charger_etat_passe, executer_fabrication, numero_passe_courante
+from atelier.livraison import (
+    construire_carte_livraison,
+    construire_contexte_livraison,
+    rendre_livraison_markdown,
+)
+from atelier.mesures import calculer_mesures_commande
+from atelier.plan import valider_plan
 from atelier.registre import inscrire_transition
 from atelier.stockage import (
     BAIL_STATUT_ACTIF,
@@ -37,8 +47,10 @@ from atelier.stockage import (
     creer_commande_idempotente,
     dossier_de_commande,
     ecrire_json_atomique,
+    ecrire_resultat_sous_verrou,
     heure_depart_processus,
     horodatage_iso,
+    horodatage_precise_iso,
     lire_bail,
     lire_commande,
     lister_commandes,
@@ -49,6 +61,7 @@ from atelier.stockage import (
     transitionner,
     verrou_commande,
 )
+from atelier.verification import verifier_passe
 
 
 def _slug(titre: str) -> str:
@@ -64,19 +77,22 @@ def _generer_id(titre: str) -> str:
 def _base_sha_depot(depot: DepotDeclare) -> str | None:
     if not depot.chemin.is_dir():
         return None
-    try:
-        res = subprocess.run(
-            ["git", "-C", str(depot.chemin), "rev-parse", "HEAD"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=5,
-        )
-        if res.returncode == 0:
-            sha = res.stdout.strip()
-            return sha or None
-    except (OSError, subprocess.SubprocessError):
-        pass
+    for ref in ("refs/heads/main^{commit}", "HEAD"):
+        try:
+            res = subprocess.run(
+                ["git", "-C", str(depot.chemin), "rev-parse", "--verify", ref],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=5,
+            )
+            if res.returncode == 0:
+                sha = res.stdout.strip()
+                if sha:
+                    return sha
+        except (OSError, subprocess.SubprocessError):
+            pass
     return None
 
 
@@ -280,7 +296,7 @@ def _lancer_etape_detachee(
                 "jeton": jeton_eff,
                 "acquis_le": horodatage_iso(moment),
                 "renouvele_le": horodatage_iso(moment),
-                "expire_le": horodatage_iso(moment + timedelta(seconds=config.bail_duree_s)),
+                "expire_le": horodatage_precise_iso(moment + timedelta(seconds=config.bail_duree_s)),
             }
             ecrire_json_atomique(dossier / "bail.json", bail_retour)
 
@@ -322,16 +338,20 @@ def _passer_en_echec(
     erreur: Exception,
     *,
     jeton_bail: str | None = None,
+    mises_a_jour_extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     motif = erreur.message if isinstance(erreur, ErreurAtelier) else str(erreur)
     code_err = erreur.code if isinstance(erreur, ErreurAtelier) else type(erreur).__name__
+    maj: dict[str, Any] = {"etape_echec": etape.value, "motif_echec": motif}
+    if mises_a_jour_extra:
+        maj.update(mises_a_jour_extra)
     cmd_echec, _deja = transitionner(
         config.dossier_commandes,
         commande_id,
         Etat.ECHEC,
         revision_attendue=revision_attendue,
         action="etape_echec",
-        mises_a_jour={"etape_echec": etape.value, "motif_echec": motif},
+        mises_a_jour=maj,
         details_journal={"code": code_err, "motif": motif, "etape": etape.value},
         details_archives={"code": code_err, "motif": motif},
         jeton_bail=jeton_bail,
@@ -349,9 +369,13 @@ def executer_etape(
     revision_attendue: int,
     jeton_bail: str | None = None,
     enchainer_spec: bool = True,
+    enchainer_verification: bool = True,
     evenement_arret: threading.Event | None = None,
+    lecteur_quotas: Callable[[], dict[str, Any]] | None = None,
+    lanceur_enclume: Callable[..., Any] | None = None,
+    lanceur_banc: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Exécute de façon synchrone une étape d'architecte (`spec_en_cours` ou `plan_en_cours`)."""
+    """Exécute de façon synchrone une étape longue (`spec_en_cours`, `plan_en_cours`, `en_fabrication`, `verification`)."""
     if evenement_arret is not None and evenement_arret.is_set():
         raise BailPerdu(
             f"Bail perdu avant l'exécution de {etape.value} pour {commande_id}",
@@ -519,8 +543,302 @@ def executer_etape(
         reconcilier_commande(config, commande_id)
         return cmd_attente
 
+    if etape == Etat.EN_FABRICATION:
+        try:
+            res_fab = executer_fabrication(
+                config=config,
+                commande_id=commande_id,
+                commande=cmd,
+                depot=depot,
+                revision_attendue=revision_attendue,
+                jeton_bail=jeton_bail,
+                evenement_arret=evenement_arret,
+                lecteur_quotas=lecteur_quotas,
+            )
+        except BailPerdu:
+            raise
+        except Exception as exc:
+            if _finaliser_annulation_si_demandee(config, commande_id, jeton_bail=jeton_bail):
+                return lire_commande(config.dossier_commandes, commande_id)
+            return _passer_en_echec(
+                config, commande_id, etape, revision_attendue, exc, jeton_bail=jeton_bail
+            )
+
+        if evenement_arret is not None and evenement_arret.is_set():
+            raise BailPerdu(
+                f"Bail perdu en fin de fabrication pour {commande_id}",
+                details={"commande_id": commande_id},
+            )
+        if res_fab.statut == "annulee" or _finaliser_annulation_si_demandee(
+            config, commande_id, jeton_bail=jeton_bail
+        ):
+            return lire_commande(config.dossier_commandes, commande_id)
+
+        passes_maj = max(int(cmd.get("passes_count", 0)), res_fab.numero_passe)
+        maj_communes: dict[str, Any] = {"passes_count": passes_maj}
+        if res_fab.branche is not None:
+            maj_communes["branche"] = res_fab.branche
+        if res_fab.base_sha is not None and cmd.get("base_sha") is None:
+            maj_communes["base_sha"] = res_fab.base_sha
+        if res_fab.head_sha is not None:
+            maj_communes["head_sha"] = res_fab.head_sha
+
+        if res_fab.statut == "en_attente":
+            maj_attente = dict(maj_communes)
+            maj_attente["motif_attente"] = res_fab.motif
+            cmd_att, _deja = transitionner(
+                config.dossier_commandes,
+                commande_id,
+                Etat.EN_ATTENTE,
+                revision_attendue=revision_attendue,
+                action="quota_en_attente",
+                mises_a_jour=maj_attente,
+                details_journal={"motif": res_fab.motif, "passe": res_fab.numero_passe},
+                details_archives={"motif": res_fab.motif},
+                jeton_bail=jeton_bail,
+                etat_attendu=Etat.EN_FABRICATION,
+            )
+            reconcilier_commande(config, commande_id)
+            return cmd_att
+
+        if res_fab.statut == "echec":
+            err = ErreurAtelier(
+                res_fab.motif or "Échec de la fabrication",
+                code=res_fab.code_erreur or "FABRICATION_ECHEC",
+            )
+            return _passer_en_echec(
+                config,
+                commande_id,
+                Etat.EN_FABRICATION,
+                revision_attendue,
+                err,
+                jeton_bail=jeton_bail,
+                mises_a_jour_extra=maj_communes,
+            )
+
+        # Fabrication terminée → passage en vérification
+        maj_verif = dict(maj_communes)
+        maj_verif.update(
+            {
+                "renvoi_en_attente": None,
+                "motif_attente": None,
+                "etape_echec": None,
+                "motif_echec": None,
+                "etape_interrompue": None,
+            }
+        )
+        cmd_verif, _deja = transitionner(
+            config.dossier_commandes,
+            commande_id,
+            Etat.VERIFICATION,
+            revision_attendue=revision_attendue,
+            action="fabrication_terminee",
+            mises_a_jour=maj_verif,
+            details_journal={"passe": res_fab.numero_passe, "head_sha": res_fab.head_sha},
+            details_archives={"passe": res_fab.numero_passe},
+            jeton_bail=jeton_bail,
+            etat_attendu=Etat.EN_FABRICATION,
+            renouveler_bail_duree_s=config.bail_duree_s if jeton_bail else None,
+        )
+        reconcilier_commande(config, commande_id)
+        if enchainer_verification:
+            return executer_etape(
+                config,
+                commande_id,
+                Etat.VERIFICATION,
+                revision_attendue=int(cmd_verif["revision"]),
+                jeton_bail=jeton_bail,
+                evenement_arret=evenement_arret,
+                lecteur_quotas=lecteur_quotas,
+                lanceur_enclume=lanceur_enclume,
+                lanceur_banc=lanceur_banc,
+            )
+        return cmd_verif
+
+    if etape == Etat.VERIFICATION:
+        num_passe = numero_passe_courante(cmd)
+        dossier_passe = dossier / "passes" / str(num_passe)
+        etat_passe = charger_etat_passe(dossier, num_passe)
+        chemin_plan = (
+            dossier_passe / "plan.json"
+            if (dossier_passe / "plan.json").is_file()
+            else dossier / "plan.json"
+        )
+        if etat_passe is None or not chemin_plan.is_file():
+            return _passer_en_echec(
+                config,
+                commande_id,
+                Etat.VERIFICATION,
+                revision_attendue,
+                ErreurVerification(
+                    f"État de passe ou plan introuvable pour vérifier la passe {num_passe}",
+                    code="DONNEES_VERIFICATION_ABSENTES",
+                ),
+                jeton_bail=jeton_bail,
+            )
+
+        try:
+            plan = valider_plan(
+                json.loads(chemin_plan.read_text(encoding="utf-8")),
+                config,
+                depot_attendu=depot.nom,
+            )
+            verif = verifier_passe(
+                config=config,
+                commande_id=commande_id,
+                depot=depot,
+                plan=plan,
+                numero_passe=num_passe,
+                base_sha=str(etat_passe["base_sha"]),
+                head_sha=str(etat_passe["head_sha"]),
+                lanceur_enclume=lanceur_enclume,
+                lanceur_banc=lanceur_banc,
+                evenement_arret=evenement_arret,
+            )
+        except BailPerdu:
+            raise
+        except Exception as exc:
+            if _finaliser_annulation_si_demandee(config, commande_id, jeton_bail=jeton_bail):
+                return lire_commande(config.dossier_commandes, commande_id)
+            return _passer_en_echec(
+                config, commande_id, Etat.VERIFICATION, revision_attendue, exc, jeton_bail=jeton_bail
+            )
+
+        if evenement_arret is not None and evenement_arret.is_set():
+            raise BailPerdu(
+                f"Bail perdu avant écriture de verification.json pour {commande_id}",
+                details={"commande_id": commande_id},
+            )
+        if _finaliser_annulation_si_demandee(config, commande_id, jeton_bail=jeton_bail):
+            return lire_commande(config.dossier_commandes, commande_id)
+
+        ecrire_resultat_sous_verrou(
+            dossier,
+            dossier_passe / "verification.json",
+            verif,
+            commande_id=commande_id,
+            jeton_bail=jeton_bail,
+            etat_attendu=Etat.VERIFICATION,
+            revision_attendue=revision_attendue,
+        )
+
+        # Panne d'infrastructure Enclume ≠ tests échoués : on s'arrête en `echec` (réessayable).
+        if verif["tests"]["infrastructure_en_echec"]:
+            return _passer_en_echec(
+                config,
+                commande_id,
+                Etat.VERIFICATION,
+                revision_attendue,
+                ErreurVerification(
+                    str(verif["tests"].get("erreur") or "Enclume en panne d'infrastructure"),
+                    code="ENCLUME_INFRASTRUCTURE",
+                    details={"passe": num_passe},
+                ),
+                jeton_bail=jeton_bail,
+            )
+
+        # Rédaction de la livraison par l'architecte confiné (tests réussis OU échoués : la carte le dit)
+        contexte_liv = construire_contexte_livraison(
+            commande=cmd,
+            etat_passe=etat_passe,
+            verification=verif,
+        )
+        debut_liv = time.monotonic()
+        try:
+            livraison_arch = rediger_livraison(
+                dossier_commande=dossier,
+                depot=depot,
+                contexte_passe=contexte_liv,
+                config=config,
+                passe=num_passe,
+                ecrire_fichier=False,
+                evenement_arret=evenement_arret,
+            )
+        except BailPerdu:
+            raise
+        except Exception as exc:
+            if _finaliser_annulation_si_demandee(config, commande_id, jeton_bail=jeton_bail):
+                return lire_commande(config.dossier_commandes, commande_id)
+            return _passer_en_echec(
+                config, commande_id, Etat.VERIFICATION, revision_attendue, exc, jeton_bail=jeton_bail
+            )
+        duree_liv = round(time.monotonic() - debut_liv, 3)
+
+        if evenement_arret is not None and evenement_arret.is_set():
+            raise BailPerdu(
+                f"Bail perdu avant écriture de la livraison pour {commande_id}",
+                details={"commande_id": commande_id},
+            )
+        if _finaliser_annulation_si_demandee(config, commande_id, jeton_bail=jeton_bail):
+            return lire_commande(config.dossier_commandes, commande_id)
+
+        horo_liv = horodatage_iso()
+        carte = construire_carte_livraison(
+            commande=cmd,
+            etat_passe=etat_passe,
+            verification=verif,
+            livraison_architecte=livraison_arch,
+            duree_livraison_s=duree_liv,
+            livre_le=horo_liv,
+        )
+        livraison_md = rendre_livraison_markdown(carte)
+        etat_passe_liv = dict(etat_passe)
+        etat_passe_liv["statut"] = "livree"
+        etat_passe_liv["durees_etapes_s"] = dict(carte["durees_par_etape_s"])
+
+        cmd_pour_mesures = dict(cmd)
+        cmd_pour_mesures["head_sha"] = etat_passe_liv["head_sha"]
+        cmd_pour_mesures["passes_count"] = carte["nombre_passes"]
+        mesures = calculer_mesures_commande(
+            cmd_pour_mesures,
+            dossier,
+            depot=depot,
+            etat_passe_courant=etat_passe_liv,
+            horodatage_courant=horo_liv,
+            etat_cible_imminent=Etat.LIVREE.value,
+        )
+
+        cmd_livree, _deja = transitionner(
+            config.dossier_commandes,
+            commande_id,
+            Etat.LIVREE,
+            revision_attendue=revision_attendue,
+            action="livraison_rendue",
+            mises_a_jour={
+                "branche": etat_passe_liv["branche"],
+                "head_sha": etat_passe_liv["head_sha"],
+                "passes_count": carte["nombre_passes"],
+                "verdict_architecte": livraison_arch["verdict_architecte"],
+                "tests_reussis": verif["tests"]["reussi"],
+                "etape_echec": None,
+                "motif_echec": None,
+                "etape_interrompue": None,
+            },
+            details_journal={
+                "passe": num_passe,
+                "tests_statut": verif["tests"]["statut"],
+                "verdict_architecte": livraison_arch["verdict_architecte"],
+                "banc_statut": verif["banc"]["statut"],
+            },
+            details_archives={
+                "passe": num_passe,
+                "tests_statut": verif["tests"]["statut"],
+                "verdict_architecte": livraison_arch["verdict_architecte"],
+            },
+            jeton_bail=jeton_bail,
+            etat_attendu=Etat.VERIFICATION,
+            fichiers_resultat={
+                dossier_passe / "livraison.json": carte,
+                dossier_passe / "livraison.md": livraison_md,
+                dossier_passe / "etat_passe.json": etat_passe_liv,
+                dossier / "mesures.json": mesures,
+            },
+        )
+        reconcilier_commande(config, commande_id)
+        return cmd_livree
+
     raise NonImplemente(
-        f"L'exécution automatique de l'étape {etape.value!r} n'est pas implémentée dans la livraison 1",
+        f"L'exécution automatique de l'étape {etape.value!r} n'est pas encore implémentée",
         details={"etape": etape.value},
     )
 
@@ -839,9 +1157,9 @@ def reprendre(
             details={"commande_id": commande_id},
         )
     cible = Etat(etape_nom)
-    if cible not in (Etat.SPEC_EN_COURS, Etat.PLAN_EN_COURS):
+    if cible not in (Etat.SPEC_EN_COURS, Etat.PLAN_EN_COURS, Etat.EN_FABRICATION, Etat.VERIFICATION):
         raise NonImplemente(
-            f"La reprise de l'étape {cible.value!r} sera implémentée dans les livraisons 2/3",
+            f"La reprise de l'étape {cible.value!r} sera implémentée dans la livraison 3",
             details={"commande_id": commande_id, "etape": cible.value},
         )
 
@@ -900,36 +1218,151 @@ def attendre_etape(
         time.sleep(intervalle_s)
 
 
-# --- Points d'entrée réservés aux livraisons 2 (fabrication) et 3 (acceptation) ---
+# --- Fabrication, vérification, renvoi (livraison 2) et acceptation (livraison 3) ---
 
 
-def lancer_fabrication(commande_id: str, *, config: Config | None = None) -> dict[str, Any]:
-    """Point d'entrée livraison 2 : délégations, relecture croisée et règle des 70 %."""
-    raise NonImplemente(
-        "La fabrication (section 4) n'est pas encore implémentée (livraison 2)",
-        details={"commande_id": commande_id, "section": 4},
+def lancer_fabrication(
+    commande_id: str,
+    *,
+    config: Config | None = None,
+    revision: int | None = None,
+    cle_idempotence: str | None = None,
+    lancer_travailleur: bool = True,
+) -> dict[str, Any]:
+    """Lance la fabrication (`en_attente -> en_fabrication`) dans le processus détaché avec bail."""
+    cfg = config or charger_config()
+    _verifier_baux_et_recuperer(cfg)
+    cmd = lire_commande(cfg.dossier_commandes, commande_id)
+    rev, cle = _resoudre_revision_et_cle(cmd, "lancer_fabrication", revision, cle_idempotence)
+
+    jeton_bail = secrets.token_hex(16) if lancer_travailleur else None
+    cmd_maj, deja = transitionner(
+        cfg.dossier_commandes,
+        commande_id,
+        Etat.EN_FABRICATION,
+        revision_attendue=rev,
+        action="lancer_fabrication",
+        cle_idempotence=cle,
+        mises_a_jour={
+            "motif_attente": None,
+            "etape_echec": None,
+            "motif_echec": None,
+        },
+        bail_demarrage_jeton=jeton_bail,
+        delai_grace_s=cfg.bail_grace_demarrage_s,
+    )
+    reconcilier_commande(cfg, commande_id)
+    if not deja and lancer_travailleur:
+        _lancer_etape_detachee(
+            cfg,
+            commande_id,
+            Etat.EN_FABRICATION,
+            revision=int(cmd_maj["revision"]),
+            jeton=jeton_bail,
+        )
+    return cmd_maj
+
+
+def verifier_commande(
+    commande_id: str,
+    *,
+    config: Config | None = None,
+    revision: int | None = None,
+    cle_idempotence: str | None = None,
+    lancer_travailleur: bool = True,
+) -> dict[str, Any]:
+    """Lance la vérification Enclume + livraison (`en_fabrication -> verification`) avec bail."""
+    cfg = config or charger_config()
+    _verifier_baux_et_recuperer(cfg)
+    cmd = lire_commande(cfg.dossier_commandes, commande_id)
+    rev, cle = _resoudre_revision_et_cle(cmd, "verifier_commande", revision, cle_idempotence)
+
+    jeton_bail = secrets.token_hex(16) if lancer_travailleur else None
+    cmd_maj, deja = transitionner(
+        cfg.dossier_commandes,
+        commande_id,
+        Etat.VERIFICATION,
+        revision_attendue=rev,
+        action="verifier_commande",
+        cle_idempotence=cle,
+        bail_demarrage_jeton=jeton_bail,
+        delai_grace_s=cfg.bail_grace_demarrage_s,
+    )
+    reconcilier_commande(cfg, commande_id)
+    if not deja and lancer_travailleur:
+        _lancer_etape_detachee(
+            cfg,
+            commande_id,
+            Etat.VERIFICATION,
+            revision=int(cmd_maj["revision"]),
+            jeton=jeton_bail,
+        )
+    return cmd_maj
+
+
+def renvoyer(
+    commande_id: str,
+    remarque: str,
+    *,
+    config: Config | None = None,
+    revision: int | None = None,
+    cle_idempotence: str | None = None,
+) -> dict[str, Any]:
+    """Renvoie une commande livrée (`livree -> en_attente`) pour préparer la passe N+1 depuis `head_sha`."""
+    if not isinstance(remarque, str) or not remarque.strip():
+        raise DemandeInvalide("La remarque de renvoi ne peut pas être vide")
+    cfg = config or charger_config()
+    _verifier_baux_et_recuperer(cfg)
+    cmd = lire_commande(cfg.dossier_commandes, commande_id)
+    rev, cle = _resoudre_revision_et_cle(cmd, "renvoyer", revision, cle_idempotence)
+
+    passe_actuelle = max(1, int(cmd.get("passes_count", 1)))
+    passe_cible = passe_actuelle + 1
+    remarque_nette = remarque.strip()
+    head_sha = cmd.get("head_sha")
+
+    remarques_renvoi = list(cmd.get("remarques_renvoi", []))
+    remarques_renvoi.append(
+        {
+            "passe_source": passe_actuelle,
+            "passe_cible": passe_cible,
+            "remarque": remarque_nette,
+            "head_sha": head_sha,
+            "ts": horodatage_iso(),
+        }
     )
 
-
-def verifier_commande(commande_id: str, *, config: Config | None = None) -> dict[str, Any]:
-    """Point d'entrée livraison 2 : vérification dans l'Enclume et Banc d'essai."""
-    raise NonImplemente(
-        "La vérification dans l'Enclume (section 4) n'est pas encore implémentée (livraison 2)",
-        details={"commande_id": commande_id, "section": 4},
+    cmd_maj, _deja = transitionner(
+        cfg.dossier_commandes,
+        commande_id,
+        Etat.EN_ATTENTE,
+        revision_attendue=rev,
+        action="renvoyer",
+        cle_idempotence=cle,
+        mises_a_jour={
+            "remarques_renvoi": remarques_renvoi,
+            "renvoi_en_attente": {
+                "passe_cible": passe_cible,
+                "remarque": remarque_nette,
+                "depuis_sha": head_sha,
+            },
+            "motif_attente": f"Renvoi passe {passe_cible} : {remarque_nette}",
+        },
+        details_journal={
+            "remarque": remarque_nette,
+            "passe_source": passe_actuelle,
+            "passe_cible": passe_cible,
+            "depuis_sha": head_sha,
+        },
+        details_archives={"passe_cible": passe_cible, "remarque": remarque_nette},
     )
+    reconcilier_commande(cfg, commande_id)
+    return cmd_maj
 
 
 def accepter(commande_id: str, *, config: Config | None = None) -> dict[str, Any]:
     """Point d'entrée livraison 3 : acceptation transactionnelle Touch ID, retest et push."""
     raise NonImplemente(
         "L'acceptation (section 5) n'est pas encore implémentée (livraison 3)",
-        details={"commande_id": commande_id, "section": 5},
-    )
-
-
-def renvoyer(commande_id: str, remarque: str, *, config: Config | None = None) -> dict[str, Any]:
-    """Point d'entrée livraison 3 : renvoi d'une commande livrée avec remarque (passe N+1)."""
-    raise NonImplemente(
-        "Le renvoi (section 5) n'est pas encore implémenté (livraison 3)",
         details={"commande_id": commande_id, "section": 5},
     )

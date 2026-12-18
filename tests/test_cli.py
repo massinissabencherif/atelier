@@ -92,7 +92,7 @@ class TestCliAtelier:
         code2 = main(["--json", "renvoyer", "cmd-quelconque", "--remarque", "À revoir"])
         assert code2 == 1
         err2 = json.loads(capsys.readouterr().out)
-        assert err2["erreur"]["code"] == "NON_IMPLEMENTE"
+        assert err2["erreur"]["code"] == "COMMANDE_INTROUVABLE"
 
     def test_cli_corriger_reessayer_et_rapide(
         self, env_atelier: dict[str, Any], capsys: pytest.CaptureFixture[str]

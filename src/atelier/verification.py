@@ -1,0 +1,490 @@
+"""Vérification dans l'Enclume et comparaison éventuelle au Banc d'essai (section 4)."""
+
+from __future__ import annotations
+
+import importlib
+import json
+import os
+import signal
+import subprocess
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from atelier.branches import nom_branche_commande, ref_branche_commande, resoudre_ref
+from atelier.config import Config, DepotDeclare
+from atelier.erreurs import BailPerdu, ErreurBranche, ErreurVerification
+
+SCHEMA_VERIFICATION_VERSION = 1
+TAILLE_SORTIE_MAX = 8000
+
+
+@dataclass(frozen=True)
+class SourceEnclume:
+    """Représentation compatible avec `enclume.client.Source`."""
+
+    depot: Path
+    ref: str = "HEAD"
+    cible: str = "."
+    chemin: str = "."
+
+
+@dataclass(frozen=True)
+class ResultatEnclume:
+    """Représentation compatible avec `enclume.client.Resultat`."""
+
+    code: int | None
+    ident: str | None
+    dossier: Path | None
+    sortie: str
+    erreur: str | None
+
+    @property
+    def infrastructure_en_echec(self) -> bool:
+        return self.erreur is not None
+
+
+def _importer_client_enclume() -> tuple[Any, Any] | None:
+    """Importe dynamiquement `(enclume.client.Source, enclume.client.lancer)` si installé."""
+    try:
+        mod = importlib.import_module("enclume.client")
+    except ModuleNotFoundError:
+        return None
+    return mod.Source, mod.lancer
+
+
+def tronquer_sortie(texte: str, limite: int = TAILLE_SORTIE_MAX) -> tuple[str, bool]:
+    """Tronque une sortie trop longue en conservant le début et la fin."""
+    if len(texte) <= limite:
+        return texte, False
+    marqueur = "\n[... sortie tronquée ...]\n"
+    disponible = max(0, limite - len(marqueur))
+    debut = disponible // 2
+    fin = disponible - debut
+    if debut == 0:
+        return texte[-limite:], True
+    return texte[:debut] + marqueur + texte[-fin:], True
+
+
+def executer_enclume(
+    *,
+    commande_id: str,
+    depot: DepotDeclare,
+    plan: dict[str, Any],
+    head_sha_attendu: str | None = None,
+    lanceur_enclume: Callable[..., Any] | None = None,
+    evenement_arret: threading.Event | None = None,
+    limite_sortie: int = TAILLE_SORTIE_MAX,
+) -> dict[str, Any]:
+    """Lance la commande de test nommée du plan dans l'Enclume sur la tête de `atelier/<id>`.
+
+    Distingue explicitement `infrastructure_en_echec` d'un échec des tests (`code != 0`).
+    """
+    if evenement_arret is not None and evenement_arret.is_set():
+        raise BailPerdu(
+            f"Vérification Enclume annulée : bail perdu pour {commande_id}",
+            details={"commande_id": commande_id},
+        )
+
+    nom_test = str(plan["tests"])
+    if nom_test not in depot.tests:
+        raise ErreurVerification(
+            f"Commande de test {nom_test!r} non déclarée pour le dépôt {depot.nom!r}",
+            code="TEST_NON_DECLARE",
+            details={"depot": depot.nom, "test": nom_test},
+        )
+    commande_test = depot.tests[nom_test]
+    branche = nom_branche_commande(commande_id)
+
+    if head_sha_attendu is not None:
+        sha_actuel = resoudre_ref(depot.chemin, ref_branche_commande(commande_id))
+        if sha_actuel != head_sha_attendu:
+            raise ErreurBranche(
+                f"La tête de {branche} a bougé avant vérification "
+                f"(attendu {head_sha_attendu[:12]}, actuel {sha_actuel[:12]})",
+                code="BRANCHE_COURSE",
+                details={
+                    "branche": branche,
+                    "head_sha_attendu": head_sha_attendu,
+                    "head_sha_actuel": sha_actuel,
+                },
+            )
+
+    client_enclume = _importer_client_enclume()
+    cls_source = client_enclume[0] if client_enclume is not None else SourceEnclume
+    lanceur = lanceur_enclume if lanceur_enclume is not None else (
+        client_enclume[1] if client_enclume is not None else None
+    )
+
+    if lanceur is None:
+        return {
+            "nom": nom_test,
+            "commande": commande_test,
+            "image": depot.image,
+            "reseau": depot.reseau,
+            "limites": {
+                "duree_s": depot.limites.duree_s,
+                "memoire_mo": depot.limites.memoire_mo,
+                "cpus": depot.limites.cpus,
+            },
+            "statut": "infrastructure_en_echec",
+            "reussi": False,
+            "code": None,
+            "duree_s": 0.0,
+            "sortie": "",
+            "sortie_tronquee": False,
+            "ident_enclume": None,
+            "infrastructure_en_echec": True,
+            "erreur": "Bibliothèque enclume introuvable (module 'enclume.client' non installé)",
+        }
+
+    source = cls_source(depot=depot.chemin, ref=branche)
+    titre_mission = f"atelier:{commande_id}:{nom_test}"[:120]
+    debut = time.monotonic()
+    try:
+        res = lanceur(
+            sources=[source],
+            commande=commande_test,
+            image=depot.image,
+            reseau=depot.reseau,
+            duree_s=depot.limites.duree_s,
+            memoire_mo=depot.limites.memoire_mo,
+            cpus=depot.limites.cpus,
+            titre=titre_mission,
+        )
+    except BailPerdu:
+        raise
+    except Exception as exc:  # noqa: BLE001 — panne d'infrastructure / demande refusée
+        duree_s = round(time.monotonic() - debut, 3)
+        return {
+            "nom": nom_test,
+            "commande": commande_test,
+            "image": depot.image,
+            "reseau": depot.reseau,
+            "limites": {
+                "duree_s": depot.limites.duree_s,
+                "memoire_mo": depot.limites.memoire_mo,
+                "cpus": depot.limites.cpus,
+            },
+            "statut": "infrastructure_en_echec",
+            "reussi": False,
+            "code": None,
+            "duree_s": duree_s,
+            "sortie": "",
+            "sortie_tronquee": False,
+            "ident_enclume": None,
+            "infrastructure_en_echec": True,
+            "erreur": f"Échec d'infrastructure Enclume : {exc}",
+        }
+
+    duree_s = round(time.monotonic() - debut, 3)
+    if evenement_arret is not None and evenement_arret.is_set():
+        raise BailPerdu(
+            f"Bail perdu pendant la vérification Enclume pour {commande_id}",
+            details={"commande_id": commande_id},
+        )
+
+    sortie_brute = str(getattr(res, "sortie", "") or "")
+    sortie_tronq, est_tronquee = tronquer_sortie(sortie_brute, limite=limite_sortie)
+    erreur = getattr(res, "erreur", None)
+    code = getattr(res, "code", None)
+    ident = getattr(res, "ident", None)
+    infra_echec = bool(getattr(res, "infrastructure_en_echec", erreur is not None)) or code is None
+
+    if infra_echec:
+        statut = "infrastructure_en_echec"
+        reussi = False
+        erreur_txt = str(erreur) if erreur is not None else "code de retour Enclume absent"
+    elif code == 0:
+        statut = "reussi"
+        reussi = True
+        erreur_txt = None
+    else:
+        statut = "echec_tests"
+        reussi = False
+        erreur_txt = None
+
+    return {
+        "nom": nom_test,
+        "commande": commande_test,
+        "image": depot.image,
+        "reseau": depot.reseau,
+        "limites": {
+            "duree_s": depot.limites.duree_s,
+            "memoire_mo": depot.limites.memoire_mo,
+            "cpus": depot.limites.cpus,
+        },
+        "statut": statut,
+        "reussi": reussi,
+        "code": code,
+        "duree_s": duree_s,
+        "sortie": sortie_tronq,
+        "sortie_tronquee": est_tronquee,
+        "ident_enclume": ident,
+        "infrastructure_en_echec": infra_echec,
+        "erreur": erreur_txt,
+    }
+
+
+def _tuer_groupe(pid: int) -> None:
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def executer_banc(
+    *,
+    config: Config,
+    commande_id: str,
+    depot: DepotDeclare,
+    ref_champion: str,
+    ref_candidat: str,
+    lanceur_banc: Callable[..., dict[str, Any]] | None = None,
+    evenement_arret: threading.Event | None = None,
+    limite_sortie: int = TAILLE_SORTIE_MAX,
+) -> dict[str, Any]:
+    """Compare le champion actuel à `atelier/<id>` via le Banc si une cartouche est déclarée."""
+    if depot.cartouche is None:
+        return {
+            "statut": "non_applicable",
+            "cartouche": None,
+            "verdict": None,
+            "code": None,
+            "duree_s": 0.0,
+            "sortie": "",
+            "sortie_tronquee": False,
+            "erreur": None,
+        }
+
+    if evenement_arret is not None and evenement_arret.is_set():
+        raise BailPerdu(
+            f"Comparaison au Banc annulée : bail perdu pour {commande_id}",
+            details={"commande_id": commande_id},
+        )
+
+    debut = time.monotonic()
+    if lanceur_banc is not None:
+        try:
+            brut = lanceur_banc(
+                cartouche=depot.cartouche,
+                depot=depot,
+                ref_champion=ref_champion,
+                ref_candidat=ref_candidat,
+            )
+        except BailPerdu:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "statut": "erreur",
+                "cartouche": depot.cartouche,
+                "verdict": None,
+                "code": None,
+                "duree_s": round(time.monotonic() - debut, 3),
+                "sortie": "",
+                "sortie_tronquee": False,
+                "erreur": str(exc),
+            }
+        duree_s = round(time.monotonic() - debut, 3)
+        sortie_txt, tronq = tronquer_sortie(str(brut.get("sortie", "") or ""), limite=limite_sortie)
+        return {
+            "statut": str(brut.get("statut", "ok")),
+            "cartouche": depot.cartouche,
+            "verdict": brut.get("verdict"),
+            "code": brut.get("code", 0),
+            "duree_s": float(brut.get("duree_s", duree_s)),
+            "sortie": sortie_txt,
+            "sortie_tronquee": tronq,
+            "erreur": brut.get("erreur"),
+        }
+
+    cmd = [
+        config.binaire_banc,
+        "comparer",
+        "--cartouche",
+        depot.cartouche,
+        "--depot",
+        str(depot.chemin),
+        "--champion",
+        ref_champion,
+        "--candidat",
+        ref_candidat,
+    ]
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(depot.chemin),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            start_new_session=True,
+        )
+    except OSError as exc:
+        return {
+            "statut": "erreur",
+            "cartouche": depot.cartouche,
+            "verdict": None,
+            "code": None,
+            "duree_s": round(time.monotonic() - debut, 3),
+            "sortie": "",
+            "sortie_tronquee": False,
+            "erreur": f"Impossible de lancer le Banc ({config.binaire_banc}) : {exc}",
+        }
+
+    tampon_out: list[str] = []
+    tampon_err: list[str] = []
+
+    def _lire(flux: Any, cible: list[str]) -> None:
+        if flux is None:
+            return
+        try:
+            cible.append(flux.read())
+        except OSError:
+            pass
+        finally:
+            try:
+                flux.close()
+            except OSError:
+                pass
+
+    t_out = threading.Thread(target=_lire, args=(proc.stdout, tampon_out), daemon=True)
+    t_err = threading.Thread(target=_lire, args=(proc.stderr, tampon_err), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    delai_s = depot.limites.duree_s
+    echeance = time.monotonic() + delai_s
+    try:
+        while proc.poll() is None:
+            if evenement_arret is not None and evenement_arret.is_set():
+                _tuer_groupe(proc.pid)
+                proc.wait()
+                raise BailPerdu(
+                    f"Comparaison au Banc interrompue : bail perdu pour {commande_id}",
+                    details={"commande_id": commande_id},
+                )
+            reste = echeance - time.monotonic()
+            if reste <= 0:
+                _tuer_groupe(proc.pid)
+                proc.wait()
+                return {
+                    "statut": "erreur",
+                    "cartouche": depot.cartouche,
+                    "verdict": None,
+                    "code": None,
+                    "duree_s": round(time.monotonic() - debut, 3),
+                    "sortie": "",
+                    "sortie_tronquee": False,
+                    "erreur": f"Banc dépassé ({delai_s} s)",
+                }
+            if evenement_arret is not None:
+                evenement_arret.wait(min(0.05, reste))
+            else:
+                time.sleep(min(0.05, reste))
+    except BaseException:
+        if proc.poll() is None:
+            _tuer_groupe(proc.pid)
+            proc.wait()
+        raise
+    finally:
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
+
+    duree_s = round(time.monotonic() - debut, 3)
+    stdout = "".join(tampon_out).strip()
+    stderr = "".join(tampon_err).strip()
+    combine = stdout if stdout else stderr
+    sortie_tronq, est_tronquee = tronquer_sortie(combine, limite=limite_sortie)
+
+    verdict: str | None = None
+    if stdout:
+        try:
+            obj = json.loads(stdout)
+            if isinstance(obj, dict) and isinstance(obj.get("verdict"), str):
+                verdict = obj["verdict"]
+        except json.JSONDecodeError:
+            pass
+    if verdict is None:
+        verdict = "conforme" if proc.returncode == 0 else "regression"
+
+    statut = "ok" if proc.returncode == 0 else "regression"
+    return {
+        "statut": statut,
+        "cartouche": depot.cartouche,
+        "verdict": verdict,
+        "code": proc.returncode,
+        "duree_s": duree_s,
+        "sortie": sortie_tronq,
+        "sortie_tronquee": est_tronquee,
+        "erreur": stderr[:500] if proc.returncode != 0 and stderr else None,
+    }
+
+
+def verifier_passe(
+    *,
+    config: Config,
+    commande_id: str,
+    depot: DepotDeclare,
+    plan: dict[str, Any],
+    numero_passe: int,
+    base_sha: str,
+    head_sha: str,
+    lanceur_enclume: Callable[..., Any] | None = None,
+    lanceur_banc: Callable[..., dict[str, Any]] | None = None,
+    evenement_arret: threading.Event | None = None,
+    limite_sortie: int = TAILLE_SORTIE_MAX,
+) -> dict[str, Any]:
+    """Exécute la vérification complète d'une passe (Enclume + Banc si cartouche déclarée)."""
+    debut = time.monotonic()
+    branche = nom_branche_commande(commande_id)
+
+    tests = executer_enclume(
+        commande_id=commande_id,
+        depot=depot,
+        plan=plan,
+        head_sha_attendu=head_sha,
+        lanceur_enclume=lanceur_enclume,
+        evenement_arret=evenement_arret,
+        limite_sortie=limite_sortie,
+    )
+
+    if tests["infrastructure_en_echec"]:
+        banc: dict[str, Any] = {
+            "statut": "non_execute",
+            "cartouche": depot.cartouche,
+            "verdict": None,
+            "code": None,
+            "duree_s": 0.0,
+            "sortie": "",
+            "sortie_tronquee": False,
+            "erreur": "Non exécuté suite à une panne d'infrastructure de l'Enclume",
+        }
+    else:
+        banc = executer_banc(
+            config=config,
+            commande_id=commande_id,
+            depot=depot,
+            ref_champion=base_sha,
+            ref_candidat=branche,
+            lanceur_banc=lanceur_banc,
+            evenement_arret=evenement_arret,
+            limite_sortie=limite_sortie,
+        )
+
+    duree_totale = round(time.monotonic() - debut, 3)
+    return {
+        "schema_version": SCHEMA_VERIFICATION_VERSION,
+        "passe": numero_passe,
+        "branche": branche,
+        "base_sha": base_sha,
+        "head_sha": head_sha,
+        "tests": tests,
+        "banc": banc,
+        "duree_totale_s": duree_totale,
+    }

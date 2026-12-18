@@ -16,6 +16,7 @@ _DOCUMENTS_RACINE: tuple[str, ...] = (
     "demande.md",
     "spec.md",
     "plan.json",
+    "mesures.json",
 )
 
 

@@ -25,6 +25,8 @@ _CLES_CONFIG = frozenset(
         "chemin_archives",
         "hub",
         "binaire_claude",
+        "binaire_ia_delegue",
+        "binaire_banc",
         "url_vigie",
         "fichier_depots",
         "fichier_idees",
@@ -88,6 +90,8 @@ class Config:
     cartouches_connues: tuple[str, ...]
     chemin_config: Path | None = None
     bail_grace_demarrage_s: int = 30
+    binaire_ia_delegue: str = "ia-delegue"
+    binaire_banc: str = "banc"
 
     @property
     def chemin_registre_archives(self) -> Path:
@@ -330,6 +334,18 @@ def charger_config(chemin: Path | None = None) -> Config:
         if "binaire_claude" in donnees
         else "claude"
     )
+    binaire_ia_delegue = (
+        _verifier_chaine_non_vide(
+            donnees["binaire_ia_delegue"], "binaire_ia_delegue", "config.toml"
+        )
+        if "binaire_ia_delegue" in donnees
+        else "ia-delegue"
+    )
+    binaire_banc = (
+        _verifier_chaine_non_vide(donnees["binaire_banc"], "binaire_banc", "config.toml")
+        if "binaire_banc" in donnees
+        else "banc"
+    )
 
     url_vigie = (
         _verifier_chaine_non_vide(donnees["url_vigie"], "url_vigie", "config.toml")
@@ -416,4 +432,6 @@ def charger_config(chemin: Path | None = None) -> Config:
         cartouches_connues=tuple(sorted(cartouches)),
         chemin_config=chemin_cfg if chemin_cfg.exists() else None,
         bail_grace_demarrage_s=bail_grace_demarrage_s,
+        binaire_ia_delegue=binaire_ia_delegue,
+        binaire_banc=binaire_banc,
     )
