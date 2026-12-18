@@ -49,7 +49,7 @@ def schema_plan_json(
     return {
         "type": "object",
         "additionalProperties": False,
-        "required": ["schema_version", "depot", "taille", "tests", "cartouche", "taches"],
+        "required": ["schema_version", "depot", "taille", "tests", "taches"],
         "properties": {
             "schema_version": {"type": "integer", "const": SCHEMA_PLAN_VERSION},
             "depot": prop_depot,

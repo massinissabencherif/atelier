@@ -6,10 +6,10 @@ Forge, vérification dans l'Enclume, acceptation par Massi (Touch ID). Conceptio
 
 ## Architecture (livraison 1 — noyau)
 
-- `atelier.erreurs` : erreurs structurées `{code, message, details}` (`TRANSITION_INTERDITE`, `REVISION_PERIMEE`, `PLAN_INVALIDE`, `NON_IMPLEMENTE`, etc.).
+- `atelier.erreurs` : erreurs structurées `{code, message, details}` (`TRANSITION_INTERDITE`, `REVISION_PERIMEE`, `BAIL_PERDU`, `PLAN_INVALIDE`, `NON_IMPLEMENTE`, etc.).
 - `atelier.config` : chargement et validation stricte de `~/.labo-ia/atelier/config.toml` (`ATELIER_CONFIG` pour les tests) et `~/.labo-ia/atelier/depots.toml` (`[depots.<nom>]`).
-- `atelier.etats` : machine à états exhaustive (`Etat`, `TRANSITIONS`, `valider_transition`).
-- `atelier.stockage` : écritures atomiques (`tmp` + `fsync` + `os.replace`), verrous `fcntl` par commande et par dépôt, `commande.json` avec révision/CAS, `journal.jsonl` en ajout seul, baux (`pid` + heure de départ + jeton), `recuperer_interrompues()` et clés d'idempotence `<id>:<révision>:<action>`.
+- `atelier.etats` : machine à états exhaustive (`Etat`, `TRANSITIONS`, `valider_transition`), conforme à la conception et à son additif du 2026-12-18.
+- `atelier.stockage` : écritures atomiques (`tmp` + `fsync` + `os.replace`), verrous `fcntl` par commande, par dépôt et verrou global de création (`.cles-creation.json`), `commande.json` avec révision/CAS, outbox durable (`.outbox/`) écrite avant la publication de l'état avec réconciliation idempotente vers `journal.jsonl` et les Archives, baux avec statut `demarrage` (délai de grâce 30 s) puis `actif` (`pid` + heure de départ + jeton), `recuperer_interrompues()` et clés d'idempotence `<id>:<révision>:<action>`.
 - `atelier.plan` : schéma JSON v1 et validateur strict de `plan.json` (dépôts, agents, tests nommés, cartouches connues, chemins relatifs sans `..`, sans lien symbolique, sans chemin absolu, 1 à 6 tâches, délais ≤ 90 min).
 - `atelier.architecte` : appel confiné de Claude sans interface selon les options exactes de la section 3 (`rediger_spec`, `rediger_plan`, `rediger_livraison`), validation de la sortie avant toute écriture par l'Atelier.
 - `atelier.registre` : inscription de chaque transition au registre chaîné des Archives avec les empreintes SHA-256 des documents.
@@ -30,6 +30,7 @@ fichier_depots = "~/.labo-ia/atelier/depots.toml"
 fichier_idees = "~/.labo-ia/trone/idees.jsonl"
 delai_architecte_s = 300
 bail_duree_s = 120
+bail_grace_demarrage_s = 30
 ```
 
 `~/.labo-ia/atelier/depots.toml` :

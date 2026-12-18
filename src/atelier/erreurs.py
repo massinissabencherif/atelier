@@ -58,6 +58,10 @@ class ErreurStockage(ErreurAtelier):
     code_par_defaut = "ERREUR_STOCKAGE"
 
 
+class BailPerdu(ErreurAtelier):
+    code_par_defaut = "BAIL_PERDU"
+
+
 class DemandeInvalide(ErreurAtelier):
     code_par_defaut = "DEMANDE_INVALIDE"
 

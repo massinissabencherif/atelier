@@ -30,6 +30,7 @@ _CLES_CONFIG = frozenset(
         "fichier_idees",
         "delai_architecte_s",
         "bail_duree_s",
+        "bail_grace_demarrage_s",
         "cartouches",
     }
 )
@@ -86,6 +87,7 @@ class Config:
     depots: dict[str, DepotDeclare]
     cartouches_connues: tuple[str, ...]
     chemin_config: Path | None = None
+    bail_grace_demarrage_s: int = 30
 
     @property
     def chemin_registre_archives(self) -> Path:
@@ -364,6 +366,18 @@ def charger_config(chemin: Path | None = None) -> Config:
         else 120
     )
 
+    bail_grace_demarrage_s = (
+        _verifier_entier_borne(
+            donnees["bail_grace_demarrage_s"],
+            "bail_grace_demarrage_s",
+            minimum=1,
+            maximum=300,
+            contexte="config.toml",
+        )
+        if "bail_grace_demarrage_s" in donnees
+        else 30
+    )
+
     depots: dict[str, DepotDeclare] = {}
     if fichier_depots.exists():
         depots = charger_depots(fichier_depots)
@@ -401,4 +415,5 @@ def charger_config(chemin: Path | None = None) -> Config:
         depots=depots,
         cartouches_connues=tuple(sorted(cartouches)),
         chemin_config=chemin_cfg if chemin_cfg.exists() else None,
+        bail_grace_demarrage_s=bail_grace_demarrage_s,
     )

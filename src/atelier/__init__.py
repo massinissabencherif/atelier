@@ -2,6 +2,7 @@
 
 from atelier.config import Config, DepotDeclare, LimitesDepot, charger_config, charger_depots
 from atelier.erreurs import (
+    BailPerdu,
     CommandeIntrouvable,
     ConfigurationInvalide,
     DemandeInvalide,
@@ -30,6 +31,7 @@ from atelier.noyau import (
 )
 
 __all__ = [
+    "BailPerdu",
     "CommandeIntrouvable",
     "Config",
     "ConfigurationInvalide",

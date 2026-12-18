@@ -6,13 +6,16 @@ import json
 import os
 import signal
 import subprocess
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
 from atelier.config import Config, DepotDeclare
-from atelier.erreurs import ErreurArchitecte
+from atelier.erreurs import BailPerdu, ErreurArchitecte
+from atelier.etats import Etat
 from atelier.plan import TAILLES_VALIDES, schema_plan_json, valider_plan
-from atelier.stockage import ecrire_atomique, ecrire_json_atomique
+from atelier.stockage import ecrire_atomique, ecrire_json_atomique, ecrire_resultat_sous_verrou
 
 SCHEMA_SPEC_VERSION = 1
 SCHEMA_LIVRAISON_VERSION = 1
@@ -112,6 +115,15 @@ def construire_commande_claude(
     ]
 
 
+def _tuer_groupe(pid: int) -> None:
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        pass
+
+
 def _appeler_claude(
     *,
     dossier_commande: Path,
@@ -120,8 +132,15 @@ def _appeler_claude(
     consigne: str,
     config: Config,
     delai_s: int | None = None,
+    evenement_arret: threading.Event | None = None,
 ) -> Any:
     """Lance Claude confiné depuis le dossier de commande avec délai et parse le JSON."""
+    if evenement_arret is not None and evenement_arret.is_set():
+        raise BailPerdu(
+            "Appel à l'architecte annulé : bail perdu",
+            details={"dossier_commande": str(dossier_commande)},
+        )
+
     commande = construire_commande_claude(config, depot, schema)
     delai = delai_s if delai_s is not None else config.delai_architecte_s
     dossier = Path(dossier_commande).resolve()
@@ -146,26 +165,95 @@ def _appeler_claude(
             details={"binaire": config.binaire_claude},
         ) from exc
 
-    try:
-        stdout, stderr = proc.communicate(input=consigne, timeout=delai)
-    except subprocess.TimeoutExpired as exc:
+    if evenement_arret is None:
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        proc.communicate()
-        raise ErreurArchitecte(
-            f"L'architecte a dépassé le délai maximal de {delai} s",
-            code="ARCHITECTE_DELAI",
-            details={"delai_s": delai},
-        ) from exc
-    except BaseException:
+            stdout, stderr = proc.communicate(input=consigne, timeout=delai)
+        except subprocess.TimeoutExpired as exc:
+            _tuer_groupe(proc.pid)
+            proc.communicate()
+            raise ErreurArchitecte(
+                f"L'architecte a dépassé le délai maximal de {delai} s",
+                code="ARCHITECTE_DELAI",
+                details={"delai_s": delai},
+            ) from exc
+        except BaseException:
+            _tuer_groupe(proc.pid)
+            proc.wait()
+            raise
+    else:
+        tampon_out: list[str] = []
+        tampon_err: list[str] = []
+
+        def _alimenter_stdin() -> None:
+            if proc.stdin is None:
+                return
+            try:
+                proc.stdin.write(consigne)
+            except OSError:
+                pass
+            finally:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+
+        def _lire_flux(flux: Any, cible: list[str]) -> None:
+            if flux is None:
+                return
+            try:
+                cible.append(flux.read())
+            except OSError:
+                pass
+            finally:
+                try:
+                    flux.close()
+                except OSError:
+                    pass
+
+        t_in = threading.Thread(target=_alimenter_stdin, daemon=True)
+        t_out = threading.Thread(target=_lire_flux, args=(proc.stdout, tampon_out), daemon=True)
+        t_err = threading.Thread(target=_lire_flux, args=(proc.stderr, tampon_err), daemon=True)
+        t_in.start()
+        t_out.start()
+        t_err.start()
+
+        echeance = time.monotonic() + delai
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        proc.wait()
-        raise
+            while proc.poll() is None:
+                if evenement_arret.is_set():
+                    _tuer_groupe(proc.pid)
+                    proc.wait()
+                    raise BailPerdu(
+                        "Exécution de l'architecte interrompue : bail perdu",
+                        details={"dossier_commande": str(dossier)},
+                    )
+                reste = echeance - time.monotonic()
+                if reste <= 0:
+                    _tuer_groupe(proc.pid)
+                    proc.wait()
+                    raise ErreurArchitecte(
+                        f"L'architecte a dépassé le délai maximal de {delai} s",
+                        code="ARCHITECTE_DELAI",
+                        details={"delai_s": delai},
+                    )
+                evenement_arret.wait(min(0.05, reste))
+        except BaseException:
+            if proc.poll() is None:
+                _tuer_groupe(proc.pid)
+                proc.wait()
+            raise
+        finally:
+            t_in.join(timeout=1.0)
+            t_out.join(timeout=1.0)
+            t_err.join(timeout=1.0)
+
+        if evenement_arret.is_set():
+            raise BailPerdu(
+                "Exécution de l'architecte interrompue : bail perdu",
+                details={"dossier_commande": str(dossier)},
+            )
+        stdout = "".join(tampon_out)
+        stderr = "".join(tampon_err)
 
     if proc.returncode != 0:
         raise ErreurArchitecte(
@@ -389,6 +477,32 @@ def _consigne_livraison(depot: DepotDeclare, contexte_passe: dict[str, Any], pas
     return "\n".join(sections) + "\n"
 
 
+def _ecrire_resultat_architecte(
+    dossier_commande: Path,
+    chemin_cible: Path,
+    contenu: str | dict[str, Any],
+    *,
+    commande_id: str | None = None,
+    jeton_bail: str | None = None,
+    etat_attendu: Etat | str | None = None,
+    revision_attendue: int | None = None,
+) -> None:
+    if jeton_bail is not None or etat_attendu is not None or revision_attendue is not None:
+        ecrire_resultat_sous_verrou(
+            dossier_commande,
+            chemin_cible,
+            contenu,
+            commande_id=commande_id,
+            jeton_bail=jeton_bail,
+            etat_attendu=etat_attendu,
+            revision_attendue=revision_attendue,
+        )
+    elif isinstance(contenu, dict):
+        ecrire_json_atomique(chemin_cible, contenu)
+    else:
+        ecrire_atomique(chemin_cible, contenu)
+
+
 def rediger_spec(
     *,
     dossier_commande: Path,
@@ -397,7 +511,13 @@ def rediger_spec(
     config: Config,
     remarques: list[str] | None = None,
     spec_precedente: str | None = None,
+    ecrire_fichier: bool = True,
     delai_s: int | None = None,
+    commande_id: str | None = None,
+    jeton_bail: str | None = None,
+    etat_attendu: Etat | str | None = None,
+    revision_attendue: int | None = None,
+    evenement_arret: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Appelle l'architecte confiné pour rédiger la spec, valide le JSON puis écrit spec.md."""
     brut = _appeler_claude(
@@ -407,9 +527,19 @@ def rediger_spec(
         consigne=_consigne_spec(depot, demande, remarques, spec_precedente),
         config=config,
         delai_s=delai_s,
+        evenement_arret=evenement_arret,
     )
     valide = valider_sortie_spec(brut)
-    ecrire_atomique(Path(dossier_commande) / "spec.md", valide["spec_markdown"].rstrip() + "\n")
+    if ecrire_fichier:
+        _ecrire_resultat_architecte(
+            dossier_commande,
+            Path(dossier_commande) / "spec.md",
+            valide["spec_markdown"].rstrip() + "\n",
+            commande_id=commande_id,
+            jeton_bail=jeton_bail,
+            etat_attendu=etat_attendu,
+            revision_attendue=revision_attendue,
+        )
     return valide
 
 
@@ -424,6 +554,11 @@ def rediger_plan(
     remarque_renvoi: str | None = None,
     ecrire_fichier: bool = True,
     delai_s: int | None = None,
+    commande_id: str | None = None,
+    jeton_bail: str | None = None,
+    etat_attendu: Etat | str | None = None,
+    revision_attendue: int | None = None,
+    evenement_arret: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Appelle l'architecte confiné pour rédiger plan.json, valide strictement puis écrit le fichier."""
     schema = schema_plan_json(depot, config.cartouches_connues)
@@ -441,10 +576,19 @@ def rediger_plan(
         ),
         config=config,
         delai_s=delai_s,
+        evenement_arret=evenement_arret,
     )
     valide = valider_plan(brut, config, depot_attendu=depot.nom)
     if ecrire_fichier:
-        ecrire_json_atomique(Path(dossier_commande) / "plan.json", valide)
+        _ecrire_resultat_architecte(
+            dossier_commande,
+            Path(dossier_commande) / "plan.json",
+            valide,
+            commande_id=commande_id,
+            jeton_bail=jeton_bail,
+            etat_attendu=etat_attendu,
+            revision_attendue=revision_attendue,
+        )
     return valide
 
 
@@ -455,7 +599,13 @@ def rediger_livraison(
     contexte_passe: dict[str, Any],
     config: Config,
     passe: int = 1,
+    ecrire_fichier: bool = True,
     delai_s: int | None = None,
+    commande_id: str | None = None,
+    jeton_bail: str | None = None,
+    etat_attendu: Etat | str | None = None,
+    revision_attendue: int | None = None,
+    evenement_arret: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Appelle l'architecte confiné pour rédiger livraison.json, valide puis écrit dans passes/<n>/."""
     brut = _appeler_claude(
@@ -465,8 +615,18 @@ def rediger_livraison(
         consigne=_consigne_livraison(depot, contexte_passe, passe),
         config=config,
         delai_s=delai_s,
+        evenement_arret=evenement_arret,
     )
     valide = valider_sortie_livraison(brut)
-    chemin = Path(dossier_commande) / "passes" / str(passe) / "livraison.json"
-    ecrire_json_atomique(chemin, valide)
+    if ecrire_fichier:
+        chemin = Path(dossier_commande) / "passes" / str(passe) / "livraison.json"
+        _ecrire_resultat_architecte(
+            dossier_commande,
+            chemin,
+            valide,
+            commande_id=commande_id,
+            jeton_bail=jeton_bail,
+            etat_attendu=etat_attendu,
+            revision_attendue=revision_attendue,
+        )
     return valide

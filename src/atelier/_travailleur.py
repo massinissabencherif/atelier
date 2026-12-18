@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import os
 import signal
-import sys
 import threading
 from pathlib import Path
 
 from atelier.config import charger_config
+from atelier.erreurs import BailPerdu
 from atelier.etats import Etat
 from atelier.noyau import _finaliser_annulation_si_demandee, executer_etape
 from atelier.stockage import dossier_de_commande, liberer_bail, renouveler_bail
@@ -32,16 +33,21 @@ def main(argv: list[str] | None = None) -> int:
     dossier = dossier_de_commande(config.dossier_commandes, args.commande)
     etape = Etat(args.etape)
     jeton = args.jeton
+    pid = os.getpid()
 
-    # Attendre que le parent ait posé le bail sous verrou puis le renouveler
-    renouveler_bail(dossier, jeton, duree_s=config.bail_duree_s, etape=etape)
+    # Attendre que le parent ait posé/activé le bail sous verrou puis le renouveler.
+    # Si le bail n'est plus valide, arrêt immédiat sans rien exécuter ni écrire.
+    if not renouveler_bail(dossier, jeton, duree_s=config.bail_duree_s, etape=etape, pid=pid):
+        return 2
 
     arret = threading.Event()
-    intervalle = max(1.0, config.bail_duree_s / 3.0)
+    bail_perdu = threading.Event()
+    intervalle = max(0.1, min(30.0, config.bail_duree_s / 3.0))
 
     def battement() -> None:
         while not arret.wait(intervalle):
-            if not renouveler_bail(dossier, jeton, duree_s=config.bail_duree_s):
+            if not renouveler_bail(dossier, jeton, duree_s=config.bail_duree_s, pid=pid):
+                bail_perdu.set()
                 break
 
     fil = threading.Thread(target=battement, daemon=True)
@@ -53,10 +59,13 @@ def main(argv: list[str] | None = None) -> int:
             etape,
             revision_attendue=args.revision,
             jeton_bail=jeton,
+            evenement_arret=bail_perdu,
         )
-        return 0
+        return 2 if bail_perdu.is_set() else 0
+    except BailPerdu:
+        return 2
     except SystemExit:
-        _finaliser_annulation_si_demandee(config, args.commande)
+        _finaliser_annulation_si_demandee(config, args.commande, jeton_bail=jeton)
         return 143
     finally:
         arret.set()

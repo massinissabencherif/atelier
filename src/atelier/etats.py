@@ -1,4 +1,4 @@
-"""Machine à états exhaustive de l'Atelier (section 2 de la conception)."""
+"""Machine à états exhaustive de l'Atelier (conception section 2 + additif 2026-12-18)."""
 
 from __future__ import annotations
 

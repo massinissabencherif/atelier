@@ -76,6 +76,11 @@ class TestValiderPlan:
         valide = valider_plan(_plan_valide(cartouche=None), cfg)
         assert valide["cartouche"] is None
 
+        plan_sans_cle = _plan_valide()
+        del plan_sans_cle["cartouche"]
+        valide_sans_cle = valider_plan(plan_sans_cle, cfg)
+        assert valide_sans_cle["cartouche"] is None
+
     def test_plan_6_taches_accepte_7_taches_refuse(self, tmp_path: Path) -> None:
         cfg = _config_test(tmp_path)
         tache = {
@@ -195,3 +200,6 @@ class TestValiderPlan:
         assert set(schema["properties"]["tests"]["enum"]) == {"unit", "complet"}
         assert schema["properties"]["taches"]["maxItems"] == 6
         assert schema["properties"]["taches"]["items"]["properties"]["delai"]["maximum"] == 90
+        assert "cartouche" in schema["properties"]
+        assert "cartouche" not in schema["required"]
+        assert set(schema["required"]) == {"schema_version", "depot", "taille", "tests", "taches"}

@@ -179,8 +179,70 @@ duree_s = -10
         with pytest.raises(ConfigurationInvalide):
             charger_config(cfg_toml)
 
+    def test_config_bail_grace_demarrage_s(self, tmp_path: Path) -> None:
+        cfg_defaut = tmp_path / "defaut.toml"
+        cfg_defaut.write_text("", encoding="utf-8")
+        assert charger_config(cfg_defaut).bail_grace_demarrage_s == 30
+
+        cfg_custom = tmp_path / "custom.toml"
+        cfg_custom.write_text("bail_grace_demarrage_s = 45\n", encoding="utf-8")
+        assert charger_config(cfg_custom).bail_grace_demarrage_s == 45
+
+        cfg_invalide = tmp_path / "invalide.toml"
+        cfg_invalide.write_text("bail_grace_demarrage_s = 0\n", encoding="utf-8")
+        with pytest.raises(ConfigurationInvalide):
+            charger_config(cfg_invalide)
+
 
 class TestEtats:
+    def test_table_transitions_identique_conception_et_additif(self) -> None:
+        """La table du code doit être strictement identique à la conception + additif 2026-12-18."""
+        attendue: dict[Etat, frozenset[Etat]] = {
+            Etat.SPEC_EN_COURS: frozenset(
+                {Etat.SPEC_PROPOSEE, Etat.ECHEC, Etat.INTERROMPUE, Etat.ANNULATION_DEMANDEE}
+            ),
+            Etat.PLAN_EN_COURS: frozenset(
+                {
+                    Etat.EN_ATTENTE,
+                    Etat.SPEC_EN_COURS,
+                    Etat.ECHEC,
+                    Etat.INTERROMPUE,
+                    Etat.ANNULATION_DEMANDEE,
+                }
+            ),
+            Etat.SPEC_PROPOSEE: frozenset({Etat.SPEC_EN_COURS, Etat.EN_ATTENTE, Etat.ABANDONNEE}),
+            Etat.EN_ATTENTE: frozenset({Etat.EN_FABRICATION, Etat.ABANDONNEE}),
+            Etat.EN_FABRICATION: frozenset(
+                {Etat.VERIFICATION, Etat.ECHEC, Etat.INTERROMPUE, Etat.ANNULATION_DEMANDEE}
+            ),
+            Etat.ANNULATION_DEMANDEE: frozenset({Etat.ABANDONNEE}),
+            Etat.VERIFICATION: frozenset(
+                {Etat.LIVREE, Etat.ECHEC, Etat.INTERROMPUE, Etat.ANNULATION_DEMANDEE}
+            ),
+            Etat.LIVREE: frozenset({Etat.INTEGRATION, Etat.EN_ATTENTE, Etat.ABANDONNEE}),
+            Etat.INTEGRATION: frozenset(
+                {Etat.ACCEPTEE, Etat.CONFLIT, Etat.PUSH_EN_ATTENTE, Etat.INTERROMPUE, Etat.ECHEC}
+            ),
+            Etat.PUSH_EN_ATTENTE: frozenset({Etat.ACCEPTEE, Etat.CONFLIT, Etat.ABANDONNEE}),
+            Etat.CONFLIT: frozenset({Etat.EN_ATTENTE, Etat.ABANDONNEE}),
+            Etat.INTERROMPUE: frozenset(
+                {
+                    Etat.SPEC_EN_COURS,
+                    Etat.PLAN_EN_COURS,
+                    Etat.EN_FABRICATION,
+                    Etat.VERIFICATION,
+                    Etat.INTEGRATION,
+                    Etat.ABANDONNEE,
+                }
+            ),
+            Etat.ECHEC: frozenset(
+                {Etat.EN_ATTENTE, Etat.SPEC_EN_COURS, Etat.PLAN_EN_COURS, Etat.ABANDONNEE}
+            ),
+            Etat.ACCEPTEE: frozenset(),
+            Etat.ABANDONNEE: frozenset(),
+        }
+        assert TRANSITIONS == attendue
+
     def test_tous_les_etats_presents_dans_la_table(self) -> None:
         assert set(TRANSITIONS.keys()) == set(Etat)
         assert ETATS_INITIAUX == {Etat.SPEC_EN_COURS, Etat.PLAN_EN_COURS}

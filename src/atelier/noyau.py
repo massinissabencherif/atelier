@@ -9,27 +9,32 @@ import secrets
 import signal
 import subprocess
 import sys
+import threading
 import time
 import unicodedata
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
 from atelier.architecte import rediger_plan, rediger_spec
 from atelier.config import Config, DepotDeclare, charger_config
 from atelier.erreurs import (
+    BailPerdu,
     ConfigurationInvalide,
     DemandeInvalide,
     ErreurAtelier,
     NonImplemente,
-    RevisionPerimee,
     TransitionInterdite,
 )
 from atelier.etats import ETATS_ACTIFS, Etat
 from atelier.registre import inscrire_transition
 from atelier.stockage import (
+    BAIL_STATUT_ACTIF,
     SCHEMA_BAIL_VERSION,
+    _lire_commande_sans_verrou,
+    bail_est_expire,
     cle_idempotence_action,
-    creer_commande,
+    creer_commande_idempotente,
     dossier_de_commande,
     ecrire_json_atomique,
     heure_depart_processus,
@@ -39,12 +44,11 @@ from atelier.stockage import (
     lister_commandes,
     maintenant_paris,
     processus_vivant,
+    reconcilier_outbox_commande,
     recuperer_interrompues,
-    renouveler_bail,
     transitionner,
     verrou_commande,
 )
-from datetime import timedelta
 
 
 def _slug(titre: str) -> str:
@@ -144,16 +148,46 @@ def _enregistrer_archives(
     )
 
 
-def _verifier_baux_et_recuperer(config: Config) -> list[dict[str, Any]]:
-    def _sur_transition(cmd: dict[str, Any], etat_avant: str, etat_apres: str, action: str) -> None:
-        _enregistrer_archives(
-            config,
-            cmd,
-            etat_precedent=etat_avant,
-            etat_nouveau=etat_apres,
-            action=action,
-            details={"motif": "bail_expire"},
+def reconcilier_commande(config: Config, commande_id: str) -> int:
+    """Réconcilie de manière idempotente l'outbox d'une commande vers journal.jsonl et Archives."""
+    dossier = dossier_de_commande(config.dossier_commandes, commande_id)
+    if not dossier.is_dir():
+        return 0
+
+    def _publier(entree_outbox: dict[str, Any]) -> None:
+        arch = entree_outbox["archives"]
+        inscrire_transition(
+            config.chemin_registre_archives,
+            dossier,
+            arch["commande"],
+            etat_precedent=arch["etat_precedent"],
+            etat_nouveau=arch["etat_nouveau"],
+            action=arch["action"],
+            cle_idempotence=arch.get("cle_idempotence"),
+            details=arch.get("details"),
         )
+
+    return reconcilier_outbox_commande(dossier, publier_archives=_publier)
+
+
+def reconcilier_commandes(config: Config) -> int:
+    """Réconcilie l'outbox de toutes les commandes présentes dans dossier_commandes."""
+    racine = Path(config.dossier_commandes)
+    if not racine.is_dir():
+        return 0
+    total = 0
+    for entree in sorted(racine.iterdir()):
+        if not entree.is_dir() or entree.name.startswith("."):
+            continue
+        total += reconcilier_commande(config, entree.name)
+    return total
+
+
+def _verifier_baux_et_recuperer(config: Config) -> list[dict[str, Any]]:
+    reconcilier_commandes(config)
+
+    def _sur_transition(cmd: dict[str, Any], _etat_avant: str, _etat_apres: str, _action: str) -> None:
+        reconcilier_commande(config, str(cmd["id"]))
 
     return recuperer_interrompues(
         config.dossier_commandes,
@@ -166,10 +200,12 @@ def _lancer_etape_detachee(
     commande_id: str,
     etape: Etat,
     revision: int,
-) -> dict[str, Any]:
-    """Lance l'étape longue dans un processus détaché et pose son bail sous verrou."""
+    *,
+    jeton: str | None = None,
+) -> dict[str, Any] | None:
+    """Lance l'étape longue dans un processus détaché et active son bail sous verrou."""
     dossier = dossier_de_commande(config.dossier_commandes, commande_id)
-    jeton = secrets.token_hex(16)
+    jeton_eff = jeton or secrets.token_hex(16)
 
     args = [
         sys.executable,
@@ -182,7 +218,7 @@ def _lancer_etape_detachee(
         "--revision",
         str(revision),
         "--jeton",
-        jeton,
+        jeton_eff,
     ]
     if config.chemin_config is not None:
         args.extend(["--config", str(config.chemin_config)])
@@ -195,53 +231,86 @@ def _lancer_etape_detachee(
         env["ATELIER_CONFIG"] = str(config.chemin_config)
 
     log_path = dossier / "travailleur.log"
+    annulation_a_finaliser = False
     with verrou_commande(dossier):
-        with log_path.open("a", encoding="utf-8") as log_f:
-            proc = subprocess.Popen(
-                args,
-                cwd=str(dossier),
-                stdin=subprocess.DEVNULL,
-                stdout=log_f,
-                stderr=subprocess.STDOUT,
-                env=env,
-                start_new_session=True,
-                close_fds=True,
-            )
-        moment = maintenant_paris()
-        bail: dict[str, Any] = {
-            "schema_version": SCHEMA_BAIL_VERSION,
-            "commande_id": commande_id,
-            "etape": etape.value,
-            "pid": proc.pid,
-            "heure_depart_processus": heure_depart_processus(proc.pid),
-            "jeton": jeton,
-            "acquis_le": horodatage_iso(moment),
-            "renouvele_le": horodatage_iso(moment),
-            "expire_le": horodatage_iso(moment + timedelta(seconds=config.bail_duree_s)),
-        }
-        ecrire_json_atomique(dossier / "bail.json", bail)
-        return bail
+        cmd = _lire_commande_sans_verrou(dossier, commande_id)
+        if cmd["etat"] != etape.value or int(cmd["revision"]) != revision:
+            if cmd["etat"] == Etat.ANNULATION_DEMANDEE.value:
+                annulation_a_finaliser = True
+            bail_ex = lire_bail(dossier)
+            if bail_ex is not None and bail_ex.get("jeton") == jeton_eff:
+                (dossier / "bail.json").unlink(missing_ok=True)
+            bail_retour = None
+        else:
+            if jeton is not None:
+                bail_ex = lire_bail(dossier)
+                if (
+                    bail_ex is None
+                    or bail_ex.get("jeton") != jeton_eff
+                    or bail_est_expire(bail_ex)
+                ):
+                    return None
+
+            try:
+                with log_path.open("a", encoding="utf-8") as log_f:
+                    proc = subprocess.Popen(
+                        args,
+                        cwd=str(dossier),
+                        stdin=subprocess.DEVNULL,
+                        stdout=log_f,
+                        stderr=subprocess.STDOUT,
+                        env=env,
+                        start_new_session=True,
+                        close_fds=True,
+                    )
+            except OSError:
+                bail_ex = lire_bail(dossier)
+                if bail_ex is not None and bail_ex.get("jeton") == jeton_eff:
+                    (dossier / "bail.json").unlink(missing_ok=True)
+                raise
+
+            moment = maintenant_paris()
+            bail_retour = {
+                "schema_version": SCHEMA_BAIL_VERSION,
+                "commande_id": commande_id,
+                "etape": etape.value,
+                "statut": BAIL_STATUT_ACTIF,
+                "pid": proc.pid,
+                "heure_depart_processus": heure_depart_processus(proc.pid),
+                "jeton": jeton_eff,
+                "acquis_le": horodatage_iso(moment),
+                "renouvele_le": horodatage_iso(moment),
+                "expire_le": horodatage_iso(moment + timedelta(seconds=config.bail_duree_s)),
+            }
+            ecrire_json_atomique(dossier / "bail.json", bail_retour)
+
+    if annulation_a_finaliser:
+        _finaliser_annulation_si_demandee(config, commande_id, jeton_bail=jeton_eff)
+    return bail_retour
 
 
-def _finaliser_annulation_si_demandee(config: Config, commande_id: str) -> bool:
+def _finaliser_annulation_si_demandee(
+    config: Config,
+    commande_id: str,
+    *,
+    jeton_bail: str | None = None,
+) -> bool:
+    dossier = dossier_de_commande(config.dossier_commandes, commande_id)
+    if jeton_bail is not None:
+        bail = lire_bail(dossier)
+        if bail is not None and bail.get("jeton") != jeton_bail:
+            return False
     cmd = lire_commande(config.dossier_commandes, commande_id)
     if cmd["etat"] != Etat.ANNULATION_DEMANDEE.value:
         return False
-    cmd_ab, deja = transitionner(
+    transitionner(
         config.dossier_commandes,
         commande_id,
         Etat.ABANDONNEE,
         revision_attendue=int(cmd["revision"]),
         action="annulation_terminee",
     )
-    if not deja:
-        _enregistrer_archives(
-            config,
-            cmd_ab,
-            etat_precedent=Etat.ANNULATION_DEMANDEE.value,
-            etat_nouveau=Etat.ABANDONNEE.value,
-            action="annulation_terminee",
-        )
+    reconcilier_commande(config, commande_id)
     return True
 
 
@@ -251,10 +320,12 @@ def _passer_en_echec(
     etape: Etat,
     revision_attendue: int,
     erreur: Exception,
+    *,
+    jeton_bail: str | None = None,
 ) -> dict[str, Any]:
     motif = erreur.message if isinstance(erreur, ErreurAtelier) else str(erreur)
     code_err = erreur.code if isinstance(erreur, ErreurAtelier) else type(erreur).__name__
-    cmd_echec, deja = transitionner(
+    cmd_echec, _deja = transitionner(
         config.dossier_commandes,
         commande_id,
         Etat.ECHEC,
@@ -262,16 +333,11 @@ def _passer_en_echec(
         action="etape_echec",
         mises_a_jour={"etape_echec": etape.value, "motif_echec": motif},
         details_journal={"code": code_err, "motif": motif, "etape": etape.value},
+        details_archives={"code": code_err, "motif": motif},
+        jeton_bail=jeton_bail,
+        etat_attendu=etape,
     )
-    if not deja:
-        _enregistrer_archives(
-            config,
-            cmd_echec,
-            etat_precedent=etape.value,
-            etat_nouveau=Etat.ECHEC.value,
-            action="etape_echec",
-            details={"code": code_err, "motif": motif},
-        )
+    reconcilier_commande(config, commande_id)
     return cmd_echec
 
 
@@ -283,8 +349,15 @@ def executer_etape(
     revision_attendue: int,
     jeton_bail: str | None = None,
     enchainer_spec: bool = True,
+    evenement_arret: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Exécute de façon synchrone une étape d'architecte (`spec_en_cours` ou `plan_en_cours`)."""
+    if evenement_arret is not None and evenement_arret.is_set():
+        raise BailPerdu(
+            f"Bail perdu avant l'exécution de {etape.value} pour {commande_id}",
+            details={"commande_id": commande_id, "etape": etape.value},
+        )
+
     dossier = dossier_de_commande(config.dossier_commandes, commande_id)
     cmd = lire_commande(config.dossier_commandes, commande_id)
     if int(cmd["revision"]) != revision_attendue or cmd["etat"] != etape.value:
@@ -298,6 +371,7 @@ def executer_etape(
             etape,
             revision_attendue,
             ConfigurationInvalide(f"Dépôt non déclaré : {cmd['depot']!r}"),
+            jeton_bail=jeton_bail,
         )
 
     demande = (dossier / "demande.md").read_text(encoding="utf-8")
@@ -313,16 +387,27 @@ def executer_etape(
                 config=config,
                 remarques=list(cmd.get("remarques", [])),
                 spec_precedente=spec_prec,
+                ecrire_fichier=False,
+                evenement_arret=evenement_arret,
             )
+        except BailPerdu:
+            raise
         except Exception as exc:
-            if _finaliser_annulation_si_demandee(config, commande_id):
+            if _finaliser_annulation_si_demandee(config, commande_id, jeton_bail=jeton_bail):
                 return lire_commande(config.dossier_commandes, commande_id)
-            return _passer_en_echec(config, commande_id, etape, revision_attendue, exc)
+            return _passer_en_echec(
+                config, commande_id, etape, revision_attendue, exc, jeton_bail=jeton_bail
+            )
 
-        if _finaliser_annulation_si_demandee(config, commande_id):
+        if evenement_arret is not None and evenement_arret.is_set():
+            raise BailPerdu(
+                f"Bail perdu avant l'écriture de spec.md pour {commande_id}",
+                details={"commande_id": commande_id},
+            )
+        if _finaliser_annulation_si_demandee(config, commande_id, jeton_bail=jeton_bail):
             return lire_commande(config.dossier_commandes, commande_id)
 
-        cmd_maj, deja = transitionner(
+        cmd_maj, _deja = transitionner(
             config.dossier_commandes,
             commande_id,
             Etat.SPEC_PROPOSEE,
@@ -337,16 +422,11 @@ def executer_etape(
                 "etape_interrompue": None,
             },
             details_journal={"taille_estimee": resultat["taille_estimee"]},
+            jeton_bail=jeton_bail,
+            etat_attendu=Etat.SPEC_EN_COURS,
+            fichiers_resultat={dossier / "spec.md": resultat["spec_markdown"].rstrip() + "\n"},
         )
-        if not deja:
-            _enregistrer_archives(
-                config,
-                cmd_maj,
-                etat_precedent=Etat.SPEC_EN_COURS.value,
-                etat_nouveau=Etat.SPEC_PROPOSEE.value,
-                action="spec_rendue",
-                details={"taille_estimee": resultat["taille_estimee"]},
-            )
+        reconcilier_commande(config, commande_id)
         return cmd_maj
 
     if etape == Etat.PLAN_EN_COURS:
@@ -359,13 +439,23 @@ def executer_etape(
                 config=config,
                 voie_rapide=True,
                 ecrire_fichier=False,
+                evenement_arret=evenement_arret,
             )
+        except BailPerdu:
+            raise
         except Exception as exc:
-            if _finaliser_annulation_si_demandee(config, commande_id):
+            if _finaliser_annulation_si_demandee(config, commande_id, jeton_bail=jeton_bail):
                 return lire_commande(config.dossier_commandes, commande_id)
-            return _passer_en_echec(config, commande_id, etape, revision_attendue, exc)
+            return _passer_en_echec(
+                config, commande_id, etape, revision_attendue, exc, jeton_bail=jeton_bail
+            )
 
-        if _finaliser_annulation_si_demandee(config, commande_id):
+        if evenement_arret is not None and evenement_arret.is_set():
+            raise BailPerdu(
+                f"Bail perdu avant l'écriture de plan.json pour {commande_id}",
+                details={"commande_id": commande_id},
+            )
+        if _finaliser_annulation_si_demandee(config, commande_id, jeton_bail=jeton_bail):
             return lire_commande(config.dossier_commandes, commande_id)
 
         taille = plan["taille"]
@@ -376,7 +466,7 @@ def executer_etape(
                 if taille in ("normale", "grande")
                 else f"plan contenant {len(plan['taches'])} tâches (voie rapide limitée à 1)"
             )
-            cmd_bascule, deja = transitionner(
+            cmd_bascule, _deja = transitionner(
                 config.dossier_commandes,
                 commande_id,
                 Etat.SPEC_EN_COURS,
@@ -391,20 +481,11 @@ def executer_etape(
                     "motif_echec": None,
                 },
                 details_journal={"motif": motif, "taille": taille},
+                jeton_bail=jeton_bail,
+                etat_attendu=Etat.PLAN_EN_COURS,
+                renouveler_bail_duree_s=config.bail_duree_s if jeton_bail else None,
             )
-            if not deja:
-                _enregistrer_archives(
-                    config,
-                    cmd_bascule,
-                    etat_precedent=Etat.PLAN_EN_COURS.value,
-                    etat_nouveau=Etat.SPEC_EN_COURS.value,
-                    action="bascule_voie_normale",
-                    details={"motif": motif, "taille": taille},
-                )
-            if jeton_bail:
-                renouveler_bail(
-                    dossier, jeton_bail, duree_s=config.bail_duree_s, etape=Etat.SPEC_EN_COURS
-                )
+            reconcilier_commande(config, commande_id)
             if enchainer_spec:
                 return executer_etape(
                     config,
@@ -412,12 +493,12 @@ def executer_etape(
                     Etat.SPEC_EN_COURS,
                     revision_attendue=int(cmd_bascule["revision"]),
                     jeton_bail=jeton_bail,
+                    evenement_arret=evenement_arret,
                 )
             return cmd_bascule
 
-        # Voie rapide validée (taille petite, 1 tâche) : écriture atomique de plan.json
-        ecrire_json_atomique(dossier / "plan.json", plan)
-        cmd_attente, deja = transitionner(
+        # Voie rapide validée (taille petite, 1 tâche) : écriture atomique de plan.json sous verrou vérifié
+        cmd_attente, _deja = transitionner(
             config.dossier_commandes,
             commande_id,
             Etat.EN_ATTENTE,
@@ -430,16 +511,12 @@ def executer_etape(
                 "etape_interrompue": None,
             },
             details_journal={"taille": taille, "nb_taches": len(plan["taches"])},
+            details_archives={"taille": taille},
+            jeton_bail=jeton_bail,
+            etat_attendu=Etat.PLAN_EN_COURS,
+            fichiers_resultat={dossier / "plan.json": plan},
         )
-        if not deja:
-            _enregistrer_archives(
-                config,
-                cmd_attente,
-                etat_precedent=Etat.PLAN_EN_COURS.value,
-                etat_nouveau=Etat.EN_ATTENTE.value,
-                action="plan_rapide_valide",
-                details={"taille": taille},
-            )
+        reconcilier_commande(config, commande_id)
         return cmd_attente
 
     raise NonImplemente(
@@ -489,20 +566,14 @@ def commander(
         contenu = texte.strip()
         idee_id = None
 
-    if cle_idempotence is not None:
-        for existante in lister_commandes(cfg.dossier_commandes):
-            if cle_idempotence in existante.get("cles_idempotence", {}):
-                return existante
-
     depot_obj = cfg.depots[depot]
-    commande_id = _generer_id(titre)
     voie = "rapide" if rapide else "normale"
     etat_initial = Etat.PLAN_EN_COURS if rapide else Etat.SPEC_EN_COURS
-
     demande_md = f"# {titre.strip()}\n\n{contenu}\n"
-    cmd = creer_commande(
+
+    cmd, deja_existante, jeton_bail = creer_commande_idempotente(
         cfg.dossier_commandes,
-        commande_id=commande_id,
+        generer_id=lambda: _generer_id(titre),
         depot=depot,
         titre=titre.strip(),
         demande_markdown=demande_md,
@@ -511,17 +582,18 @@ def commander(
         base_sha=_base_sha_depot(depot_obj),
         idee_id=idee_id,
         cle_idempotence=cle_idempotence,
+        creer_bail_demarrage=lancer_travailleur,
+        delai_grace_s=cfg.bail_grace_demarrage_s,
     )
-    _enregistrer_archives(
-        cfg,
-        cmd,
-        etat_precedent=None,
-        etat_nouveau=etat_initial.value,
-        action="commander",
-        cle_idempotence=cle_idempotence,
-    )
-    if lancer_travailleur:
-        _lancer_etape_detachee(cfg, commande_id, etat_initial, revision=int(cmd["revision"]))
+    reconcilier_commande(cfg, str(cmd["id"]))
+    if not deja_existante and lancer_travailleur:
+        _lancer_etape_detachee(
+            cfg,
+            str(cmd["id"]),
+            etat_initial,
+            revision=int(cmd["revision"]),
+            jeton=jeton_bail,
+        )
     return cmd
 
 
@@ -531,10 +603,12 @@ def etat(
     config: Config | None = None,
     verifier_baux: bool = True,
 ) -> dict[str, Any] | list[dict[str, Any]]:
-    """Renvoie l'état d'une commande ou la liste des commandes (après contrôle des baux)."""
+    """Renvoie l'état d'une commande ou la liste des commandes (après réconciliation et contrôle des baux)."""
     cfg = config or charger_config()
     if verifier_baux:
         _verifier_baux_et_recuperer(cfg)
+    else:
+        reconcilier_commandes(cfg)
     if commande_id is None:
         return lister_commandes(cfg.dossier_commandes)
     return lire_commande(cfg.dossier_commandes, commande_id)
@@ -572,8 +646,7 @@ def valider_spec(
                 details={"commande_id": commande_id},
             )
 
-    etat_avant = cmd["etat"]
-    cmd_maj, deja = transitionner(
+    cmd_maj, _deja = transitionner(
         cfg.dossier_commandes,
         commande_id,
         Etat.EN_ATTENTE,
@@ -581,15 +654,7 @@ def valider_spec(
         action="valider_spec",
         cle_idempotence=cle,
     )
-    if not deja:
-        _enregistrer_archives(
-            cfg,
-            cmd_maj,
-            etat_precedent=etat_avant,
-            etat_nouveau=Etat.EN_ATTENTE.value,
-            action="valider_spec",
-            cle_idempotence=cle,
-        )
+    reconcilier_commande(cfg, commande_id)
     return cmd_maj
 
 
@@ -612,7 +677,7 @@ def corriger_spec(
 
     remarques = list(cmd.get("remarques", []))
     remarques.append(remarque.strip())
-    etat_avant = cmd["etat"]
+    jeton_bail = secrets.token_hex(16) if lancer_travailleur else None
 
     cmd_maj, deja = transitionner(
         cfg.dossier_commandes,
@@ -623,21 +688,18 @@ def corriger_spec(
         cle_idempotence=cle,
         mises_a_jour={"remarques": remarques},
         details_journal={"remarque": remarque.strip()},
+        bail_demarrage_jeton=jeton_bail,
+        delai_grace_s=cfg.bail_grace_demarrage_s,
     )
-    if not deja:
-        _enregistrer_archives(
+    reconcilier_commande(cfg, commande_id)
+    if not deja and lancer_travailleur:
+        _lancer_etape_detachee(
             cfg,
-            cmd_maj,
-            etat_precedent=etat_avant,
-            etat_nouveau=Etat.SPEC_EN_COURS.value,
-            action="corriger_spec",
-            cle_idempotence=cle,
-            details={"remarque": remarque.strip()},
+            commande_id,
+            Etat.SPEC_EN_COURS,
+            revision=int(cmd_maj["revision"]),
+            jeton=jeton_bail,
         )
-        if lancer_travailleur:
-            _lancer_etape_detachee(
-                cfg, commande_id, Etat.SPEC_EN_COURS, revision=int(cmd_maj["revision"])
-            )
     return cmd_maj
 
 
@@ -676,26 +738,17 @@ def abandonner(
         mises_a_jour=mises_a_jour or None,
         details_journal={"motif": motif.strip()} if motif and motif.strip() else None,
     )
-    if not deja:
-        _enregistrer_archives(
-            cfg,
-            cmd_maj,
-            etat_precedent=etat_avant,
-            etat_nouveau=cible.value,
-            action="abandonner",
-            cle_idempotence=cle,
-            details={"motif": motif.strip()} if motif and motif.strip() else None,
-        )
-        if cible == Etat.ANNULATION_DEMANDEE:
-            dossier = dossier_de_commande(cfg.dossier_commandes, commande_id)
-            bail = lire_bail(dossier)
-            if bail and isinstance(bail.get("pid"), int) and processus_vivant(bail["pid"]):
-                depart = bail.get("heure_depart_processus")
-                if depart is None or heure_depart_processus(bail["pid"]) == depart:
-                    try:
-                        os.killpg(bail["pid"], signal.SIGTERM)
-                    except OSError:
-                        pass
+    reconcilier_commande(cfg, commande_id)
+    if not deja and cible == Etat.ANNULATION_DEMANDEE:
+        dossier = dossier_de_commande(cfg.dossier_commandes, commande_id)
+        bail = lire_bail(dossier)
+        if bail and isinstance(bail.get("pid"), int) and processus_vivant(bail["pid"]):
+            depart = bail.get("heure_depart_processus")
+            if depart is None or heure_depart_processus(bail["pid"]) == depart:
+                try:
+                    os.killpg(bail["pid"], signal.SIGTERM)
+                except OSError:
+                    pass
     return cmd_maj
 
 
@@ -728,6 +781,9 @@ def reessayer(
     else:
         cible = Etat.EN_ATTENTE
 
+    va_lancer = lancer_travailleur and cible in (Etat.SPEC_EN_COURS, Etat.PLAN_EN_COURS)
+    jeton_bail = secrets.token_hex(16) if va_lancer else None
+
     cmd_maj, deja = transitionner(
         cfg.dossier_commandes,
         commande_id,
@@ -736,18 +792,18 @@ def reessayer(
         action="reessayer",
         cle_idempotence=cle,
         mises_a_jour={"etape_echec": None, "motif_echec": None},
+        bail_demarrage_jeton=jeton_bail,
+        delai_grace_s=cfg.bail_grace_demarrage_s,
     )
-    if not deja:
-        _enregistrer_archives(
+    reconcilier_commande(cfg, commande_id)
+    if not deja and va_lancer:
+        _lancer_etape_detachee(
             cfg,
-            cmd_maj,
-            etat_precedent=etat_avant,
-            etat_nouveau=cible.value,
-            action="reessayer",
-            cle_idempotence=cle,
+            commande_id,
+            cible,
+            revision=int(cmd_maj["revision"]),
+            jeton=jeton_bail,
         )
-        if lancer_travailleur and cible in (Etat.SPEC_EN_COURS, Etat.PLAN_EN_COURS):
-            _lancer_etape_detachee(cfg, commande_id, cible, revision=int(cmd_maj["revision"]))
     return cmd_maj
 
 
@@ -766,6 +822,7 @@ def reprendre(
     rev, cle = _resoudre_revision_et_cle(cmd, "reprendre", revision, cle_idempotence)
 
     if cle in cmd.get("cles_idempotence", {}):
+        reconcilier_commande(cfg, commande_id)
         return cmd
 
     etat_avant = cmd["etat"]
@@ -788,6 +845,8 @@ def reprendre(
             details={"commande_id": commande_id, "etape": cible.value},
         )
 
+    jeton_bail = secrets.token_hex(16) if lancer_travailleur else None
+
     cmd_maj, deja = transitionner(
         cfg.dossier_commandes,
         commande_id,
@@ -796,18 +855,18 @@ def reprendre(
         action="reprendre",
         cle_idempotence=cle,
         mises_a_jour={"etape_interrompue": None},
+        bail_demarrage_jeton=jeton_bail,
+        delai_grace_s=cfg.bail_grace_demarrage_s,
     )
-    if not deja:
-        _enregistrer_archives(
+    reconcilier_commande(cfg, commande_id)
+    if not deja and lancer_travailleur:
+        _lancer_etape_detachee(
             cfg,
-            cmd_maj,
-            etat_precedent=etat_avant,
-            etat_nouveau=cible.value,
-            action="reprendre",
-            cle_idempotence=cle,
+            commande_id,
+            cible,
+            revision=int(cmd_maj["revision"]),
+            jeton=jeton_bail,
         )
-        if lancer_travailleur:
-            _lancer_etape_detachee(cfg, commande_id, cible, revision=int(cmd_maj["revision"]))
     return cmd_maj
 
 
@@ -820,6 +879,7 @@ def attendre_etape(
 ) -> dict[str, Any]:
     """Attend que le processus détaché d'une commande quitte son état actif."""
     cfg = config or charger_config()
+    dossier = dossier_de_commande(cfg.dossier_commandes, commande_id)
     echeance = time.monotonic() + delai_s
     while True:
         cmd = lire_commande(cfg.dossier_commandes, commande_id)
@@ -828,7 +888,12 @@ def attendre_etape(
         except ValueError:
             return cmd
         if etat_courant not in ETATS_ACTIFS:
-            return cmd
+            reconcilier_commande(cfg, commande_id)
+            bail = lire_bail(dossier)
+            if bail is None or bail_est_expire(bail) or time.monotonic() >= echeance:
+                return cmd
+            time.sleep(min(intervalle_s, 0.02))
+            continue
         if time.monotonic() >= echeance:
             _verifier_baux_et_recuperer(cfg)
             return lire_commande(cfg.dossier_commandes, commande_id)

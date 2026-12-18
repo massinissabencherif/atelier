@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import subprocess
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +18,9 @@ from atelier.architecte import (
     rediger_plan,
     rediger_spec,
 )
-from atelier.erreurs import ErreurArchitecte, PlanInvalide
+from atelier.erreurs import BailPerdu, ErreurArchitecte, PlanInvalide, RevisionPerimee
+from atelier.etats import Etat
+from atelier.stockage import acquerir_bail, creer_commande
 from tests.conftest import livraison_valide_exemple, plan_valide_exemple, spec_valide_exemple
 
 
@@ -193,4 +197,99 @@ class TestArchitecteConfinement:
                 delai_s=1,
             )
         assert exc.value.code == "ARCHITECTE_DELAI"
+        assert not (dossier_cmd / "spec.md").exists()
+
+    def test_ecriture_resultat_refusee_si_jeton_etat_ou_revision_invalides(
+        self, env_atelier: dict[str, Any]
+    ) -> None:
+        cfg = env_atelier["config"]
+        depot = cfg.depots["trone"]
+        creer_commande(
+            cfg.dossier_commandes,
+            commande_id="cmd-verif-ecriture",
+            depot="trone",
+            titre="Vérif verrou",
+            demande_markdown="Demande.",
+            voie="normale",
+            etat_initial=Etat.SPEC_EN_COURS,
+        )
+        dossier_cmd = cfg.dossier_commandes / "cmd-verif-ecriture"
+        bail = acquerir_bail(dossier_cmd, "cmd-verif-ecriture", Etat.SPEC_EN_COURS, duree_s=60)
+
+        # Mauvais jeton sur spec -> BailPerdu et spec.md absent
+        with pytest.raises(BailPerdu):
+            rediger_spec(
+                dossier_commande=dossier_cmd,
+                depot=depot,
+                demande="Test",
+                config=cfg,
+                commande_id="cmd-verif-ecriture",
+                jeton_bail="jeton-perdu",
+                etat_attendu=Etat.SPEC_EN_COURS,
+                revision_attendue=1,
+            )
+        assert not (dossier_cmd / "spec.md").exists()
+
+        # Révision périmée sur plan -> RevisionPerimee et plan.json absent
+        with pytest.raises(RevisionPerimee):
+            rediger_plan(
+                dossier_commande=dossier_cmd,
+                depot=depot,
+                demande="Test",
+                spec_markdown=None,
+                config=cfg,
+                ecrire_fichier=True,
+                commande_id="cmd-verif-ecriture",
+                jeton_bail=bail["jeton"],
+                etat_attendu=Etat.SPEC_EN_COURS,
+                revision_attendue=99,
+            )
+        assert not (dossier_cmd / "plan.json").exists()
+
+        # État différent sur livraison -> BailPerdu et livraison.json absent
+        with pytest.raises(BailPerdu):
+            rediger_livraison(
+                dossier_commande=dossier_cmd,
+                depot=depot,
+                contexte_passe={"passe": 1},
+                config=cfg,
+                passe=1,
+                commande_id="cmd-verif-ecriture",
+                jeton_bail=bail["jeton"],
+                etat_attendu=Etat.VERIFICATION,
+                revision_attendue=1,
+            )
+        assert not (dossier_cmd / "passes" / "1" / "livraison.json").exists()
+
+    def test_evenement_arret_interrompt_faux_claude_lent_immediatement(
+        self, env_atelier: dict[str, Any], tmp_path: Path
+    ) -> None:
+        env_atelier["definir_comportement"](
+            {"spec": {"sommeil_s": 5, "json": spec_valide_exemple()}}
+        )
+        cfg = env_atelier["config"]
+        depot = cfg.depots["trone"]
+        dossier_cmd = tmp_path / "cmd-arret-lent"
+        dossier_cmd.mkdir()
+
+        arret = threading.Event()
+
+        def _declencher_arret() -> None:
+            time.sleep(0.25)
+            arret.set()
+
+        t = threading.Thread(target=_declencher_arret, daemon=True)
+        t.start()
+        debut = time.monotonic()
+        with pytest.raises(BailPerdu):
+            rediger_spec(
+                dossier_commande=dossier_cmd,
+                depot=depot,
+                demande="Lent",
+                config=cfg,
+                evenement_arret=arret,
+            )
+        duree = time.monotonic() - debut
+        t.join(timeout=1.0)
+        assert duree < 2.5
         assert not (dossier_cmd / "spec.md").exists()

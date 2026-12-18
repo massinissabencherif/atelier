@@ -12,9 +12,11 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from atelier.erreurs import CommandeIntrouvable, RevisionPerimee, TransitionInterdite
+from atelier.erreurs import BailPerdu, CommandeIntrouvable, RevisionPerimee, TransitionInterdite
 from atelier.etats import Etat
 from atelier.stockage import (
+    BAIL_STATUT_ACTIF,
+    BAIL_STATUT_DEMARRAGE,
     SCHEMA_COMMANDE_VERSION,
     acquerir_bail,
     ajouter_journal,
@@ -22,12 +24,15 @@ from atelier.stockage import (
     cle_idempotence_action,
     creer_commande,
     ecrire_atomique,
+    ecrire_json_atomique,
     heure_depart_processus,
     liberer_bail,
     lire_bail,
     lire_commande,
     lire_journal,
     lister_commandes,
+    lister_outbox,
+    reconcilier_outbox_commande,
     recuperer_interrompues,
     renouveler_bail,
     transitionner,
@@ -269,3 +274,119 @@ class TestBailEtRecuperation:
         recuperees = recuperer_interrompues(tmp_path)
         assert recuperees == []
         assert lire_commande(tmp_path, "cmd-ok")["etat"] == "spec_en_cours"
+
+    def test_bail_demarrage_valide_pendant_grace_puis_expire_ensuite(self, tmp_path: Path) -> None:
+        creer_commande(
+            tmp_path,
+            commande_id="cmd-dem",
+            depot="trone",
+            titre="Démarrage",
+            demande_markdown="Demande",
+            voie="normale",
+            etat_initial=Etat.SPEC_EN_COURS,
+            bail_demarrage_jeton="jeton-demarrage-1",
+            delai_grace_s=30,
+        )
+        dossier = tmp_path / "cmd-dem"
+        bail = lire_bail(dossier)
+        assert bail is not None
+        assert bail["statut"] == BAIL_STATUT_DEMARRAGE
+        assert bail["pid"] is None
+
+        acquis = datetime.fromisoformat(bail["acquis_le"])
+        # Pendant le délai de grâce : pas expiré, recuperer_interrompues ne touche à rien
+        assert bail_est_expire(bail, maintenant=acquis + timedelta(seconds=15)) is False
+        assert recuperer_interrompues(tmp_path, maintenant=acquis + timedelta(seconds=15)) == []
+        assert lire_commande(tmp_path, "cmd-dem")["etat"] == "spec_en_cours"
+
+        # Après le délai de grâce : expiré -> interrompue
+        assert bail_est_expire(bail, maintenant=acquis + timedelta(seconds=31)) is True
+        rec = recuperer_interrompues(tmp_path, maintenant=acquis + timedelta(seconds=31))
+        assert len(rec) == 1
+        assert rec[0]["etat"] == "interrompue"
+
+    def test_renouveler_bail_active_demarrage_et_refuse_si_expire(self, tmp_path: Path) -> None:
+        creer_commande(
+            tmp_path,
+            commande_id="cmd-ren",
+            depot="trone",
+            titre="Renouvellement",
+            demande_markdown="Demande",
+            voie="normale",
+            etat_initial=Etat.SPEC_EN_COURS,
+            bail_demarrage_jeton="jeton-ren-1",
+            delai_grace_s=30,
+        )
+        dossier = tmp_path / "cmd-ren"
+        assert renouveler_bail(dossier, "jeton-ren-1", duree_s=60, pid=os.getpid()) is True
+        bail = lire_bail(dossier)
+        assert bail is not None
+        assert bail["statut"] == BAIL_STATUT_ACTIF
+        assert bail["pid"] == os.getpid()
+
+        # Renouvellement après expiration TTL -> False
+        futur = datetime.fromisoformat(bail["expire_le"]) + timedelta(seconds=5)
+        assert renouveler_bail(dossier, "jeton-ren-1", duree_s=60, pid=os.getpid(), maintenant=futur) is False
+
+    def test_outbox_reconcilie_journal_manquant_et_purge_non_commite(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import atelier.stockage as mod_stockage
+
+        creer_commande(
+            tmp_path,
+            commande_id="cmd-outbox",
+            depot="trone",
+            titre="Outbox",
+            demande_markdown="Demande",
+            voie="normale",
+            etat_initial=Etat.SPEC_EN_COURS,
+        )
+        dossier = tmp_path / "cmd-outbox"
+
+        # Simuler un plantage juste après commande.json, avant ajouter_journal
+        vrai_ajouter = mod_stockage.ajouter_journal
+
+        def _crash_journal(*_args: object, **_kwargs: object) -> dict:
+            raise RuntimeError("crash simulé avant journal")
+
+        monkeypatch.setattr(mod_stockage, "ajouter_journal", _crash_journal)
+        with pytest.raises(RuntimeError, match="crash simulé"):
+            transitionner(
+                tmp_path,
+                "cmd-outbox",
+                Etat.SPEC_PROPOSEE,
+                revision_attendue=1,
+                action="spec_rendue",
+            )
+        monkeypatch.setattr(mod_stockage, "ajouter_journal", vrai_ajouter)
+
+        # L'état est passé à rev 2, le journal n'a que rev 1, l'outbox contient rev 1 et rev 2
+        assert lire_commande(tmp_path, "cmd-outbox")["revision"] == 2
+        assert [e["revision"] for e in lire_journal(dossier)] == [1]
+        assert [e["revision"] for e in lister_outbox(dossier)] == [1, 2]
+
+        # Ajouter une fausse entrée d'outbox non commitée (rev 3 > rev actuelle 2)
+        ecrire_json_atomique(
+            dossier / ".outbox" / "000003.json",
+            {
+                "schema_version": 1,
+                "commande_id": "cmd-outbox",
+                "revision": 3,
+                "evenement_journal": {"type": "transition", "revision": 3},
+                "archives": {"commande": {"id": "cmd-outbox", "revision": 3}},
+            },
+        )
+
+        publies: list[int] = []
+        n = reconcilier_outbox_commande(
+            dossier, publier_archives=lambda entree: publies.append(int(entree["revision"]))
+        )
+        assert n == 2
+        assert publies == [1, 2]
+        assert [e["revision"] for e in lire_journal(dossier)] == [1, 2]
+        assert lister_outbox(dossier) == []
+
+        # Second appel : strictement idempotent
+        assert reconcilier_outbox_commande(dossier, publier_archives=lambda e: publies.append(99)) == 0
+        assert publies == [1, 2]
