@@ -77,15 +77,16 @@ class TestCliAtelier:
         assert "Bouton aperçu" in out
         assert "spec_proposee" in out
 
-    def test_erreur_structuree_json_pour_non_implemente_et_transition_interdite(
+    def test_erreur_structuree_json_pour_introuvable_et_transition_interdite(
         self, env_atelier: dict[str, Any], capsys: pytest.CaptureFixture[str]
     ) -> None:
         code = main(["--json", "accepter", "cmd-quelconque"])
         assert code == 1
         err = json.loads(capsys.readouterr().out)
         assert err["schema_version"] == 1
+        assert err["version_api"] == 1
         assert err["ok"] is False
-        assert err["erreur"]["code"] == "NON_IMPLEMENTE"
+        assert err["erreur"]["code"] == "COMMANDE_INTROUVABLE"
         assert "message" in err["erreur"]
         assert "details" in err["erreur"]
 
@@ -151,3 +152,46 @@ class TestCliAtelier:
         corr = json.loads(capsys.readouterr().out)
         assert corr["donnees"]["etat"] == "spec_proposee"
         assert corr["donnees"]["remarques"] == ["Préciser les délais"]
+
+    def test_cli_etat_json_liste_et_accepter_reessayer(
+        self,
+        tmp_path: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from tests.test_acceptation import _preparer_env_acceptation, _retest_ok_capture
+
+        env = _preparer_env_acceptation(tmp_path)
+        cid = env["commande_id"]
+        cfg_path = env["config_path"]
+
+        # atelier etat --json (liste résumée version_api=1)
+        assert main(["--config", str(cfg_path), "etat", "--json"]) == 0
+        liste = json.loads(capsys.readouterr().out)
+        assert liste["version_api"] == 1
+        assert liste["ok"] is True
+        assert len(liste["donnees"]) == 1
+        assert liste["donnees"][0]["id"] == cid
+        assert liste["donnees"][0]["prochaine_action_massi"] == "accepter"
+        assert "depuis" in liste["donnees"][0]
+
+        # atelier accepter --json (push en panne -> push_en_attente) puis atelier reessayer --json
+        bare_off = tmp_path / "remote_off.git"
+        monkeypatch.setattr(
+            "atelier.verification._importer_client_enclume",
+            lambda: (
+                __import__("atelier.verification", fromlist=["SourceEnclume"]).SourceEnclume,
+                _retest_ok_capture([], hook=lambda _k: env["bare"].rename(bare_off)),
+            ),
+        )
+        assert main(["--config", str(cfg_path), "accepter", cid, "--json"]) == 0
+        res_acc = json.loads(capsys.readouterr().out)
+        assert res_acc["ok"] is True
+        assert res_acc["donnees"]["etat"] == "push_en_attente"
+
+        bare_off.rename(env["bare"])
+        assert main(["--config", str(cfg_path), "reessayer", cid, "--json"]) == 0
+        res_re = json.loads(capsys.readouterr().out)
+        assert res_re["ok"] is True
+        assert res_re["donnees"]["etat"] == "acceptee"
+        assert res_re["donnees"]["merge_sha"] == res_acc["donnees"]["merge_sha_en_attente"]

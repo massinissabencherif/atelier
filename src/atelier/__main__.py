@@ -10,6 +10,12 @@ from typing import Any
 
 from atelier.config import charger_config
 from atelier.erreurs import ErreurAtelier
+from atelier.interface import (
+    VERSION_API,
+    commande as interface_commande,
+    commandes as interface_commandes,
+    prochaine_action_massi,
+)
 from atelier.noyau import (
     abandonner,
     accepter,
@@ -24,7 +30,7 @@ from atelier.noyau import (
     valider_spec,
 )
 
-SCHEMA_API_VERSION = 1
+SCHEMA_API_VERSION = VERSION_API
 
 
 def _construire_parseur() -> argparse.ArgumentParser:
@@ -100,7 +106,11 @@ def _construire_parseur() -> argparse.ArgumentParser:
     p_ab.add_argument("--revision", type=int, default=None)
     p_ab.add_argument("--cle-idempotence", default=None)
 
-    p_re = sous.add_parser("reessayer", parents=[commun_sous], help="Réessayer après un échec")
+    p_re = sous.add_parser(
+        "reessayer",
+        parents=[commun_sous],
+        help="Réessayer après un échec, un conflit ou un push en attente",
+    )
     p_re.add_argument("id", help="Identifiant de la commande")
     p_re.add_argument("--revision", type=int, default=None)
     p_re.add_argument("--cle-idempotence", default=None)
@@ -118,8 +128,14 @@ def _construire_parseur() -> argparse.ArgumentParser:
     p_fab.add_argument("--cle-idempotence", default=None)
     p_fab.add_argument("--attendre", action="store_true")
 
-    p_acc = sous.add_parser("accepter", parents=[commun_sous], help="Accepter une commande livrée (livraison 3)")
+    p_acc = sous.add_parser(
+        "accepter",
+        parents=[commun_sous],
+        help="Accepter une commande livrée (Touch ID, fusion, retest et push)",
+    )
     p_acc.add_argument("id", help="Identifiant de la commande")
+    p_acc.add_argument("--revision", type=int, default=None)
+    p_acc.add_argument("--cle-idempotence", default=None)
 
     p_renv = sous.add_parser("renvoyer", parents=[commun_sous], help="Renvoyer une commande livrée (passe N+1)")
     p_renv.add_argument("id", help="Identifiant de la commande")
@@ -142,8 +158,17 @@ def _afficher_commande_lisible(cmd: dict[str, Any]) -> str:
         lignes.append(f"Branche  : {cmd['branche']}")
     if cmd.get("head_sha"):
         lignes.append(f"Head SHA : {cmd['head_sha']}")
+    if cmd.get("merge_sha"):
+        lignes.append(f"Merge SHA: {cmd['merge_sha']}")
+    if cmd.get("merge_sha_en_attente"):
+        lignes.append(f"Push att.: {cmd['merge_sha_en_attente']}")
+    if cmd.get("alerte_main_local"):
+        lignes.append(f"Main loc.: {cmd['alerte_main_local']}")
     if cmd.get("passes_count"):
         lignes.append(f"Passes   : {cmd['passes_count']}")
+    action_suiv = prochaine_action_massi(str(cmd["etat"]))
+    if action_suiv:
+        lignes.append(f"Action   : {action_suiv}")
     if cmd.get("bascule_voie_normale"):
         lignes.append(f"Alerte   : basculée en voie normale ({cmd.get('motif_bascule')})")
     if cmd.get("motif_attente"):
@@ -198,6 +223,31 @@ def main(argv: list[str] | None = None) -> int:
             if args.attendre:
                 resultat = attendre_etape(resultat["id"], config=cfg)
         elif sc == "etat":
+            if format_json:
+                rep = (
+                    interface_commandes(cfg)
+                    if args.id is None
+                    else interface_commande(cfg, args.id)
+                )
+                if not rep["ok"]:
+                    _imprimer_json(
+                        {
+                            "schema_version": SCHEMA_API_VERSION,
+                            "version_api": VERSION_API,
+                            "ok": False,
+                            "erreur": rep["erreur"],
+                        }
+                    )
+                    return 1
+                _imprimer_json(
+                    {
+                        "schema_version": SCHEMA_API_VERSION,
+                        "version_api": VERSION_API,
+                        "ok": True,
+                        "donnees": rep["donnees"],
+                    }
+                )
+                return 0
             resultat = etat(args.id, config=cfg)
         elif sc == "valider-spec":
             resultat = valider_spec(
@@ -252,7 +302,12 @@ def main(argv: list[str] | None = None) -> int:
             if args.attendre:
                 resultat = attendre_etape(resultat["id"], config=cfg)
         elif sc == "accepter":
-            resultat = accepter(args.id, config=cfg)
+            resultat = accepter(
+                args.id,
+                config=cfg,
+                revision=args.revision,
+                cle_idempotence=args.cle_idempotence,
+            )
         elif sc == "renvoyer":
             resultat = renvoyer(
                 args.id,
@@ -266,7 +321,14 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
         if format_json:
-            _imprimer_json({"schema_version": SCHEMA_API_VERSION, "ok": True, "donnees": resultat})
+            _imprimer_json(
+                {
+                    "schema_version": SCHEMA_API_VERSION,
+                    "version_api": VERSION_API,
+                    "ok": True,
+                    "donnees": resultat,
+                }
+            )
         elif isinstance(resultat, list):
             print(_afficher_liste_lisible(resultat))
         else:
@@ -278,6 +340,7 @@ def main(argv: list[str] | None = None) -> int:
             _imprimer_json(
                 {
                     "schema_version": SCHEMA_API_VERSION,
+                    "version_api": VERSION_API,
                     "ok": False,
                     "erreur": exc.en_dict(),
                 }

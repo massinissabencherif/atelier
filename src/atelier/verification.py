@@ -75,6 +75,8 @@ def executer_enclume(
     depot: DepotDeclare,
     plan: dict[str, Any],
     head_sha_attendu: str | None = None,
+    ref_cible: str | None = None,
+    titre_suffixe: str | None = None,
     lanceur_enclume: Callable[..., Any] | None = None,
     evenement_arret: threading.Event | None = None,
     limite_sortie: int = TAILLE_SORTIE_MAX,
@@ -98,16 +100,18 @@ def executer_enclume(
         )
     commande_test = depot.tests[nom_test]
     branche = nom_branche_commande(commande_id)
+    ref_source = ref_cible if ref_cible is not None else branche
+    ref_verif = ref_cible if ref_cible is not None else ref_branche_commande(commande_id)
 
     if head_sha_attendu is not None:
-        sha_actuel = resoudre_ref(depot.chemin, ref_branche_commande(commande_id))
+        sha_actuel = resoudre_ref(depot.chemin, ref_verif)
         if sha_actuel != head_sha_attendu:
             raise ErreurBranche(
-                f"La tête de {branche} a bougé avant vérification "
+                f"La tête de {ref_source} a bougé avant vérification "
                 f"(attendu {head_sha_attendu[:12]}, actuel {sha_actuel[:12]})",
                 code="BRANCHE_COURSE",
                 details={
-                    "branche": branche,
+                    "branche": ref_source,
                     "head_sha_attendu": head_sha_attendu,
                     "head_sha_actuel": sha_actuel,
                 },
@@ -141,8 +145,9 @@ def executer_enclume(
             "erreur": "Bibliothèque enclume introuvable (module 'enclume.client' non installé)",
         }
 
-    source = cls_source(depot=depot.chemin, ref=branche)
-    titre_mission = f"atelier:{commande_id}:{nom_test}"[:120]
+    source = cls_source(depot=depot.chemin, ref=ref_source)
+    titre_base = f"atelier:{commande_id}:{nom_test}"
+    titre_mission = (f"{titre_base}:{titre_suffixe}" if titre_suffixe else titre_base)[:120]
     debut = time.monotonic()
     try:
         res = lanceur(

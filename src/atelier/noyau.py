@@ -17,15 +17,25 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
+from atelier.acceptation import (
+    chemin_intention_integration,
+    chemin_signature_acceptation,
+    construire_intention_initiale,
+    executer_integration,
+    reessayer_push,
+)
 from atelier.architecte import rediger_livraison, rediger_plan, rediger_spec
+from atelier.branches import ref_branche_commande, resoudre_ref, tete_main
 from atelier.config import Config, DepotDeclare, charger_config
 from atelier.erreurs import (
     BailPerdu,
     ConfigurationInvalide,
     DemandeInvalide,
     ErreurAtelier,
+    ErreurIntegration,
     ErreurVerification,
     NonImplemente,
+    RevisionPerimee,
     TransitionInterdite,
 )
 from atelier.etats import ETATS_ACTIFS, Etat
@@ -38,10 +48,12 @@ from atelier.livraison import (
 from atelier.mesures import calculer_mesures_commande
 from atelier.plan import valider_plan
 from atelier.registre import inscrire_transition
+from atelier.signature import signer_decision
 from atelier.stockage import (
     BAIL_STATUT_ACTIF,
     SCHEMA_BAIL_VERSION,
     _lire_commande_sans_verrou,
+    activer_bail,
     bail_est_expire,
     cle_idempotence_action,
     creer_commande_idempotente,
@@ -51,6 +63,7 @@ from atelier.stockage import (
     heure_depart_processus,
     horodatage_iso,
     horodatage_precise_iso,
+    liberer_bail,
     lire_bail,
     lire_commande,
     lister_commandes,
@@ -58,8 +71,10 @@ from atelier.stockage import (
     processus_vivant,
     reconcilier_outbox_commande,
     recuperer_interrompues,
+    renouveler_bail,
     transitionner,
     verrou_commande,
+    verrou_depot,
 )
 from atelier.verification import verifier_passe
 
@@ -837,6 +852,18 @@ def executer_etape(
         reconcilier_commande(config, commande_id)
         return cmd_livree
 
+    if etape == Etat.INTEGRATION:
+        return executer_integration(
+            config=config,
+            commande_id=commande_id,
+            revision_attendue=revision_attendue,
+            jeton_bail=jeton_bail,
+            evenement_arret=evenement_arret,
+            lanceur_enclume=lanceur_enclume,
+            verrou_depot_deja_tenu=False,
+            reconcilier_fn=reconcilier_commande,
+        )
+
     raise NonImplemente(
         f"L'exécution automatique de l'étape {etape.value!r} n'est pas encore implémentée",
         details={"etape": etape.value},
@@ -1078,17 +1105,24 @@ def reessayer(
     cle_idempotence: str | None = None,
     lancer_travailleur: bool = True,
 ) -> dict[str, Any]:
-    """Réessaie une commande en `echec` (ou `push_en_attente` en livraison 3)."""
+    """Réessaie une commande en `echec`, `conflit` ou `push_en_attente`."""
     cfg = config or charger_config()
     _verifier_baux_et_recuperer(cfg)
     cmd = lire_commande(cfg.dossier_commandes, commande_id)
     rev, cle = _resoudre_revision_et_cle(cmd, "reessayer", revision, cle_idempotence)
 
+    if cle in cmd.get("cles_idempotence", {}):
+        reconcilier_commande(cfg, commande_id)
+        return cmd
+
     etat_avant = cmd["etat"]
     if etat_avant == Etat.PUSH_EN_ATTENTE.value:
-        raise NonImplemente(
-            "La reprise d'un push en attente sera implémentée dans la livraison 3 (acceptation)",
-            details={"commande_id": commande_id, "etat": etat_avant},
+        return reessayer_push(
+            config=cfg,
+            commande_id=commande_id,
+            revision=rev,
+            cle_idempotence=cle,
+            reconcilier_fn=reconcilier_commande,
         )
 
     etape_echec = cmd.get("etape_echec")
@@ -1125,6 +1159,62 @@ def reessayer(
     return cmd_maj
 
 
+def _executer_integration_avec_bail(
+    config: Config,
+    commande_id: str,
+    *,
+    revision_attendue: int,
+    jeton_bail: str,
+    lanceur_enclume: Callable[..., Any] | None = None,
+    verrou_depot_deja_tenu: bool = False,
+) -> dict[str, Any]:
+    """Exécute `executer_integration` dans le processus courant sous bail renouvelé."""
+    dossier = dossier_de_commande(config.dossier_commandes, commande_id)
+    pid = os.getpid()
+    active = activer_bail(
+        dossier,
+        jeton_bail,
+        pid=pid,
+        duree_s=config.bail_duree_s,
+        etape=Etat.INTEGRATION,
+    )
+    if active is None:
+        raise BailPerdu(
+            f"Impossible d'activer le bail d'intégration pour {commande_id}",
+            details={"commande_id": commande_id},
+        )
+
+    arret = threading.Event()
+    bail_perdu = threading.Event()
+    intervalle = max(0.1, min(30.0, config.bail_duree_s / 3.0))
+
+    def _battement() -> None:
+        while not arret.wait(intervalle):
+            if not renouveler_bail(
+                dossier, jeton_bail, duree_s=config.bail_duree_s, pid=pid
+            ):
+                bail_perdu.set()
+                break
+
+    fil = threading.Thread(target=_battement, daemon=True)
+    fil.start()
+    try:
+        return executer_integration(
+            config=config,
+            commande_id=commande_id,
+            revision_attendue=revision_attendue,
+            jeton_bail=jeton_bail,
+            evenement_arret=bail_perdu,
+            lanceur_enclume=lanceur_enclume,
+            verrou_depot_deja_tenu=verrou_depot_deja_tenu,
+            reconcilier_fn=reconcilier_commande,
+        )
+    finally:
+        arret.set()
+        fil.join(timeout=2.0)
+        liberer_bail(dossier, jeton_bail)
+
+
 def reprendre(
     commande_id: str,
     *,
@@ -1132,8 +1222,9 @@ def reprendre(
     revision: int | None = None,
     cle_idempotence: str | None = None,
     lancer_travailleur: bool = True,
+    lanceur_enclume: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    """Reprend une commande `interrompue` à son étape en cours."""
+    """Reprend une commande `interrompue` à son étape en cours (y compris `integration`)."""
     cfg = config or charger_config()
     _verifier_baux_et_recuperer(cfg)
     cmd = lire_commande(cfg.dossier_commandes, commande_id)
@@ -1157,13 +1248,21 @@ def reprendre(
             details={"commande_id": commande_id},
         )
     cible = Etat(etape_nom)
-    if cible not in (Etat.SPEC_EN_COURS, Etat.PLAN_EN_COURS, Etat.EN_FABRICATION, Etat.VERIFICATION):
-        raise NonImplemente(
-            f"La reprise de l'étape {cible.value!r} sera implémentée dans la livraison 3",
+    if cible not in (
+        Etat.SPEC_EN_COURS,
+        Etat.PLAN_EN_COURS,
+        Etat.EN_FABRICATION,
+        Etat.VERIFICATION,
+        Etat.INTEGRATION,
+    ):
+        raise TransitionInterdite(
+            f"Impossible de reprendre l'étape {cible.value!r}",
             details={"commande_id": commande_id, "etape": cible.value},
         )
 
-    jeton_bail = secrets.token_hex(16) if lancer_travailleur else None
+    executer_integration_sync = cible == Etat.INTEGRATION and lanceur_enclume is not None
+    besoin_bail = lancer_travailleur or executer_integration_sync
+    jeton_bail = secrets.token_hex(16) if besoin_bail else None
 
     cmd_maj, deja = transitionner(
         cfg.dossier_commandes,
@@ -1177,14 +1276,24 @@ def reprendre(
         delai_grace_s=cfg.bail_grace_demarrage_s,
     )
     reconcilier_commande(cfg, commande_id)
-    if not deja and lancer_travailleur:
-        _lancer_etape_detachee(
-            cfg,
-            commande_id,
-            cible,
-            revision=int(cmd_maj["revision"]),
-            jeton=jeton_bail,
-        )
+    if not deja:
+        if executer_integration_sync and jeton_bail is not None:
+            return _executer_integration_avec_bail(
+                cfg,
+                commande_id,
+                revision_attendue=int(cmd_maj["revision"]),
+                jeton_bail=jeton_bail,
+                lanceur_enclume=lanceur_enclume,
+                verrou_depot_deja_tenu=False,
+            )
+        if lancer_travailleur:
+            _lancer_etape_detachee(
+                cfg,
+                commande_id,
+                cible,
+                revision=int(cmd_maj["revision"]),
+                jeton=jeton_bail,
+            )
     return cmd_maj
 
 
@@ -1360,9 +1469,170 @@ def renvoyer(
     return cmd_maj
 
 
-def accepter(commande_id: str, *, config: Config | None = None) -> dict[str, Any]:
-    """Point d'entrée livraison 3 : acceptation transactionnelle Touch ID, retest et push."""
-    raise NonImplemente(
-        "L'acceptation (section 5) n'est pas encore implémentée (livraison 3)",
-        details={"commande_id": commande_id, "section": 5},
-    )
+def accepter(
+    commande_id: str,
+    *,
+    config: Config | None = None,
+    revision: int | None = None,
+    cle_idempotence: str | None = None,
+    lanceur_enclume: Callable[..., Any] | None = None,
+    lancer_travailleur: bool = False,
+) -> dict[str, Any]:
+    """Accepte une commande livrée (verrou par dépôt, Touch ID, fusion, retest Enclume et push)."""
+    cfg = config or charger_config()
+    _verifier_baux_et_recuperer(cfg)
+    cmd_init = lire_commande(cfg.dossier_commandes, commande_id)
+    nom_depot = str(cmd_init["depot"])
+
+    with verrou_depot(cfg.dossier_commandes, nom_depot):
+        cmd = lire_commande(cfg.dossier_commandes, commande_id)
+        rev, cle = _resoudre_revision_et_cle(cmd, "accepter", revision, cle_idempotence)
+
+        if cle in cmd.get("cles_idempotence", {}):
+            reconcilier_commande(cfg, commande_id)
+            return cmd
+
+        if int(cmd["revision"]) != rev:
+            raise RevisionPerimee(
+                f"Révision périmée pour {commande_id} : attendue {rev}, actuelle {cmd['revision']}",
+                details={
+                    "commande_id": commande_id,
+                    "revision_attendue": rev,
+                    "revision_actuelle": int(cmd["revision"]),
+                    "etat_actuel": cmd["etat"],
+                },
+            )
+
+        if cmd["etat"] != Etat.LIVREE.value:
+            raise TransitionInterdite(
+                f"L'acceptation requiert l'état 'livree' (actuel : {cmd['etat']!r})",
+                details={
+                    "commande_id": commande_id,
+                    "source": cmd["etat"],
+                    "cible": Etat.INTEGRATION.value,
+                },
+            )
+
+        depot = cfg.depots.get(nom_depot)
+        if depot is None:
+            raise ConfigurationInvalide(
+                f"Dépôt non déclaré : {nom_depot!r}",
+                details={"depot": nom_depot},
+            )
+
+        dossier = dossier_de_commande(cfg.dossier_commandes, commande_id)
+        numero_passe = numero_passe_courante(cmd)
+        chemin_liv = dossier / "passes" / str(numero_passe) / "livraison.json"
+        livraison: dict[str, Any] = {}
+        if chemin_liv.is_file():
+            try:
+                brut_liv = json.loads(chemin_liv.read_text(encoding="utf-8"))
+                if isinstance(brut_liv, dict):
+                    livraison = brut_liv
+            except (OSError, json.JSONDecodeError):
+                livraison = {}
+
+        head_cmd = cmd.get("head_sha")
+        head_liv = livraison.get("head_sha")
+        if head_cmd and head_liv and head_cmd != head_liv:
+            raise ErreurIntegration(
+                f"Incohérence de head_sha livré pour {commande_id}",
+                code="TETE_DIVERGENTE",
+                details={"head_commande": head_cmd, "head_livraison": head_liv},
+            )
+        head_sha_livre = head_liv or head_cmd
+        if not isinstance(head_sha_livre, str) or not head_sha_livre:
+            raise ErreurIntegration(
+                f"Aucun head_sha livré pour {commande_id}",
+                code="TETE_DIVERGENTE",
+                details={"commande_id": commande_id},
+            )
+
+        # Contrôle obligatoire AVANT signature : la tête de atelier/<id> doit égaler head_sha livré
+        sha_branche = resoudre_ref(depot.chemin, ref_branche_commande(commande_id))
+        if sha_branche != head_sha_livre:
+            raise ErreurIntegration(
+                f"La tête de atelier/{commande_id} ({sha_branche[:12]}) diffère du head_sha livré ({head_sha_livre[:12]})",
+                code="TETE_DIVERGENTE",
+                details={
+                    "commande_id": commande_id,
+                    "head_sha_livre": head_sha_livre,
+                    "head_sha_branche": sha_branche,
+                },
+            )
+
+        base_sha = livraison.get("base_sha") or cmd.get("base_sha") or tete_main(depot.chemin)
+
+        # Signature Touch ID sur la décision avant tout changement d'état
+        signature_rec = signer_decision(
+            commande_id=commande_id,
+            passe=numero_passe,
+            depot=nom_depot,
+            base_sha=str(base_sha),
+            head_sha=head_sha_livre,
+            config=cfg,
+        )
+
+        intention_init = construire_intention_initiale(
+            commande_id=commande_id,
+            numero_passe=numero_passe,
+            depot=nom_depot,
+            base_sha_livree=str(base_sha),
+            head_sha=head_sha_livre,
+            signature=signature_rec,
+        )
+
+        jeton_bail = secrets.token_hex(16)
+        cmd_int, deja = transitionner(
+            cfg.dossier_commandes,
+            commande_id,
+            Etat.INTEGRATION,
+            revision_attendue=rev,
+            action="accepter",
+            cle_idempotence=cle,
+            mises_a_jour={
+                "signature_acceptation": signature_rec,
+                "etape_echec": None,
+                "motif_echec": None,
+                "etape_interrompue": None,
+            },
+            details_journal={
+                "passe": numero_passe,
+                "head_sha": head_sha_livre,
+                "principal": signature_rec["principal"],
+                "ts_utc": signature_rec["objet"]["ts_utc"],
+            },
+            details_archives={
+                "passe": numero_passe,
+                "head_sha": head_sha_livre,
+                "signature": signature_rec,
+            },
+            fichiers_resultat={
+                chemin_signature_acceptation(dossier, numero_passe): signature_rec,
+                chemin_intention_integration(dossier, numero_passe): intention_init,
+            },
+            bail_demarrage_jeton=jeton_bail,
+            delai_grace_s=cfg.bail_grace_demarrage_s,
+        )
+        reconcilier_commande(cfg, commande_id)
+        if deja:
+            return cmd_int
+
+        if lancer_travailleur:
+            _lancer_etape_detachee(
+                cfg,
+                commande_id,
+                Etat.INTEGRATION,
+                revision=int(cmd_int["revision"]),
+                jeton=jeton_bail,
+            )
+            return cmd_int
+
+        return _executer_integration_avec_bail(
+            cfg,
+            commande_id,
+            revision_attendue=int(cmd_int["revision"]),
+            jeton_bail=jeton_bail,
+            lanceur_enclume=lanceur_enclume,
+            verrou_depot_deja_tenu=True,
+        )

@@ -193,6 +193,35 @@ duree_s = -10
         with pytest.raises(ConfigurationInvalide):
             charger_config(cfg_invalide)
 
+    def test_config_parametres_signature(self, tmp_path: Path) -> None:
+        cfg_ok = tmp_path / "sig_ok.toml"
+        cle = tmp_path / "id_ed25519.pub"
+        cfg_ok.write_text(
+            f"""
+binaire_signataire = "~/.local/bin/forge-signer"
+cle_publique_signature = "{cle}"
+principal_signature = "massi@forge"
+delai_signature_s = 45
+""",
+            encoding="utf-8",
+        )
+        cfg = charger_config(cfg_ok)
+        assert not cfg.binaire_signataire.startswith("~")
+        assert cfg.binaire_signataire.endswith("/.local/bin/forge-signer")
+        assert cfg.cle_publique_signature == cle.resolve()
+        assert cfg.principal_signature == "massi@forge"
+        assert cfg.delai_signature_s == 45
+
+        cfg_princ_ko = tmp_path / "sig_ko.toml"
+        cfg_princ_ko.write_text('principal_signature = "massi forge"\n', encoding="utf-8")
+        with pytest.raises(ConfigurationInvalide):
+            charger_config(cfg_princ_ko)
+
+        cfg_delai_ko = tmp_path / "delai_ko.toml"
+        cfg_delai_ko.write_text("delai_signature_s = 0\n", encoding="utf-8")
+        with pytest.raises(ConfigurationInvalide):
+            charger_config(cfg_delai_ko)
+
 
 class TestEtats:
     def test_table_transitions_identique_conception_et_additif(self) -> None:

@@ -84,3 +84,11 @@ class ErreurDelegation(ErreurAtelier):
 
 class ErreurVerification(ErreurAtelier):
     code_par_defaut = "ERREUR_VERIFICATION"
+
+
+class ErreurSignature(ErreurAtelier):
+    code_par_defaut = "ERREUR_SIGNATURE"
+
+
+class ErreurIntegration(ErreurAtelier):
+    code_par_defaut = "ERREUR_INTEGRATION"

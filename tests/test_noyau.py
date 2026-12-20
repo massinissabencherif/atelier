@@ -276,8 +276,10 @@ class TestBailExpireRepriseAbandonEtStubs:
         with pytest.raises(TransitionInterdite):
             valider_spec(cmd["id"], config=cfg)
 
-    def test_point_entree_livraison_3_leve_non_implemente(self, env_atelier: dict[str, Any]) -> None:
+    def test_accepter_commande_inexistante_leve_introuvable(self, env_atelier: dict[str, Any]) -> None:
+        from atelier.erreurs import CommandeIntrouvable
+
         cfg = env_atelier["config"]
-        with pytest.raises(NonImplemente) as exc1:
+        with pytest.raises(CommandeIntrouvable) as exc1:
             accepter("cmd-x", config=cfg)
-        assert exc1.value.code == "NON_IMPLEMENTE"
+        assert exc1.value.code == "COMMANDE_INTROUVABLE"

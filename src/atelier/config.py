@@ -27,6 +27,11 @@ _CLES_CONFIG = frozenset(
         "binaire_claude",
         "binaire_ia_delegue",
         "binaire_banc",
+        "binaire_signataire",
+        "binaire_ssh_keygen",
+        "cle_publique_signature",
+        "principal_signature",
+        "delai_signature_s",
         "url_vigie",
         "fichier_depots",
         "fichier_idees",
@@ -92,6 +97,11 @@ class Config:
     bail_grace_demarrage_s: int = 30
     binaire_ia_delegue: str = "ia-delegue"
     binaire_banc: str = "banc"
+    binaire_signataire: str = "~/.local/bin/forge-signer"
+    binaire_ssh_keygen: str = "ssh-keygen"
+    cle_publique_signature: Path | None = None
+    principal_signature: str | None = None
+    delai_signature_s: int = 60
 
     @property
     def chemin_registre_archives(self) -> Path:
@@ -346,6 +356,54 @@ def charger_config(chemin: Path | None = None) -> Config:
         if "binaire_banc" in donnees
         else "banc"
     )
+    binaire_signataire_brut = (
+        _verifier_chaine_non_vide(
+            donnees["binaire_signataire"], "binaire_signataire", "config.toml"
+        )
+        if "binaire_signataire" in donnees
+        else "~/.local/bin/forge-signer"
+    )
+    binaire_signataire = os.path.expanduser(binaire_signataire_brut)
+
+    binaire_ssh_keygen = (
+        os.path.expanduser(
+            _verifier_chaine_non_vide(
+                donnees["binaire_ssh_keygen"], "binaire_ssh_keygen", "config.toml"
+            )
+        )
+        if "binaire_ssh_keygen" in donnees
+        else "ssh-keygen"
+    )
+
+    cle_publique_signature: Path | None = None
+    if "cle_publique_signature" in donnees:
+        cle_str = _verifier_chaine_non_vide(
+            donnees["cle_publique_signature"], "cle_publique_signature", "config.toml"
+        )
+        cle_publique_signature = Path(cle_str).expanduser().resolve()
+
+    principal_signature: str | None = None
+    if "principal_signature" in donnees:
+        principal_signature = _verifier_chaine_non_vide(
+            donnees["principal_signature"], "principal_signature", "config.toml"
+        )
+        if any(c.isspace() for c in principal_signature):
+            raise ConfigurationInvalide(
+                "config.toml : 'principal_signature' ne doit contenir aucun espace",
+                details={"champ": "principal_signature", "valeur": principal_signature},
+            )
+
+    delai_signature_s = (
+        _verifier_entier_borne(
+            donnees["delai_signature_s"],
+            "delai_signature_s",
+            minimum=1,
+            maximum=300,
+            contexte="config.toml",
+        )
+        if "delai_signature_s" in donnees
+        else 60
+    )
 
     url_vigie = (
         _verifier_chaine_non_vide(donnees["url_vigie"], "url_vigie", "config.toml")
@@ -434,4 +492,9 @@ def charger_config(chemin: Path | None = None) -> Config:
         bail_grace_demarrage_s=bail_grace_demarrage_s,
         binaire_ia_delegue=binaire_ia_delegue,
         binaire_banc=binaire_banc,
+        binaire_signataire=binaire_signataire,
+        binaire_ssh_keygen=binaire_ssh_keygen,
+        cle_publique_signature=cle_publique_signature,
+        principal_signature=principal_signature,
+        delai_signature_s=delai_signature_s,
     )

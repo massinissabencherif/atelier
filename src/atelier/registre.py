@@ -80,6 +80,8 @@ def inscrire_transition(
         donnees["cle_idempotence"] = cle_idempotence
     if details:
         donnees["details"] = dict(details)
+        if "signature" in details:
+            donnees["signature"] = details["signature"]
 
     if "commande" in TYPES_ENTREE:
         type_entree = "commande"

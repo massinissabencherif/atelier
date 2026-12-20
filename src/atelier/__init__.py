@@ -10,7 +10,9 @@ from atelier.erreurs import (
     ErreurAtelier,
     ErreurBranche,
     ErreurDelegation,
+    ErreurIntegration,
     ErreurQuotas,
+    ErreurSignature,
     ErreurStockage,
     ErreurVerification,
     NonImplemente,
@@ -19,6 +21,7 @@ from atelier.erreurs import (
     TransitionInterdite,
 )
 from atelier.etats import ETATS_ACTIFS, ETATS_FINAUX, ETATS_INITIAUX, TRANSITIONS, Etat
+from atelier import interface
 from atelier.noyau import (
     abandonner,
     accepter,
@@ -48,7 +51,9 @@ __all__ = [
     "ErreurAtelier",
     "ErreurBranche",
     "ErreurDelegation",
+    "ErreurIntegration",
     "ErreurQuotas",
+    "ErreurSignature",
     "ErreurStockage",
     "ErreurVerification",
     "Etat",
@@ -66,6 +71,7 @@ __all__ = [
     "commander",
     "corriger_spec",
     "etat",
+    "interface",
     "lancer_fabrication",
     "reessayer",
     "renvoyer",
