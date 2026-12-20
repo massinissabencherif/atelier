@@ -261,6 +261,47 @@ def _verifier_depot_git_existant(chemin: Path, contexte: str) -> None:
         )
 
 
+def verifier_depot_pour_execution(depot: "DepotDeclare") -> None:
+    """Rejoue la validation de la configuration juste avant l'Enclume (objets chargés ou instanciés directement).
+
+    Défense en profondeur : nom sûr, aucune source privée avec le réseau « paquets », voisins à la racine exacte
+    d'un dépôt git, sans doublon et sous leur propre nom.
+    """
+    contexte = f"dépôt {depot.nom!r}"
+    if not isinstance(depot.nom, str) or not _NOM_DEPOT.fullmatch(depot.nom):
+        raise ConfigurationInvalide(f"nom de dépôt invalide {depot.nom!r}", details={"depot": str(depot.nom)})
+    if depot.reseau == "paquets" and depot.visibilite != "public":
+        raise ConfigurationInvalide(
+            f"{contexte} : un dépôt privé ne peut pas utiliser le réseau 'paquets'",
+            details={"depot": depot.nom, "visibilite": depot.visibilite, "reseau": depot.reseau},
+        )
+    chemins_vus: list[tuple[str, Path]] = [(depot.nom, Path(depot.chemin))]
+    for cle, voisin in (depot.voisins or {}).items():
+        ctx = f"{contexte} (voisin {cle!r})"
+        if not isinstance(cle, str) or not _NOM_DEPOT.fullmatch(cle) or voisin.nom != cle or cle == depot.nom:
+            raise ConfigurationInvalide(
+                f"{ctx} : nom de voisin invalide ou discordant ({voisin.nom!r})",
+                details={"depot": depot.nom, "voisin": str(cle)},
+            )
+        if voisin.visibilite not in ("public", "prive"):
+            raise ConfigurationInvalide(f"{ctx} : visibilité invalide {voisin.visibilite!r}",
+                                        details={"depot": depot.nom, "voisin": cle})
+        if depot.reseau == "paquets" and voisin.visibilite != "public":
+            raise ConfigurationInvalide(
+                f"{ctx} : voisin privé interdit avec le réseau 'paquets'",
+                details={"depot": depot.nom, "voisin": cle, "reseau": depot.reseau},
+            )
+        chemin = Path(voisin.chemin)
+        _verifier_depot_git_existant(chemin, ctx)
+        for autre, autre_chemin in chemins_vus:
+            if _memes_chemins(chemin, autre_chemin):
+                raise ConfigurationInvalide(
+                    f"{ctx} : doublon, même dépôt git que {autre!r}",
+                    details={"depot": depot.nom, "voisin": cle, "autre": autre},
+                )
+        chemins_vus.append((cle, chemin))
+
+
 def _valider_voisins(
     brut: Any,
     *,

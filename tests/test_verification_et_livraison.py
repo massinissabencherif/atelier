@@ -537,3 +537,74 @@ class TestLivraisonEtMesures:
         assert ag["duree_totale_mediane_s"] == 200.0
         assert ag["duree_totale_p90_s"] == 280.0
         assert ag["jetons_par_agent_total"] == {"antigravity": 1500, "codex": 800}
+
+
+class TestRevalidationExecution:
+    """Relecture Codex : la validation de la configuration est rejouée juste avant l'Enclume."""
+
+    def _executer(self, depot: DepotDeclare, sha: str) -> list[dict[str, Any]]:
+        appels: list[dict[str, Any]] = []
+
+        def _faux(**kw: Any) -> ResultatEnclume:
+            appels.append(kw)
+            return ResultatEnclume(0, "id", None, "ok", None)
+
+        executer_enclume(
+            commande_id="cmd-rv", depot=depot, plan={"tests": "unit"},
+            head_sha_attendu=sha, lanceur_enclume=_faux,
+        )
+        return appels
+
+    def _depot(self, repo: Path, **kw: Any) -> DepotDeclare:
+        base: dict[str, Any] = dict(
+            nom="banc", chemin=repo, visibilite="public", tests={"unit": "pytest -q"},
+            image="python", reseau="paquets", limites=LimitesDepot(),
+        )
+        base.update(kw)
+        return DepotDeclare(**base)
+
+    def test_depot_principal_prive_avec_paquets_refuse(self, tmp_path: Path) -> None:
+        repo = _init_repo(tmp_path / "banc")
+        _, sha = creer_branche_commande(repo, "cmd-rv")
+        with pytest.raises(ConfigurationInvalide):
+            self._executer(self._depot(repo, visibilite="prive"), sha)
+
+    def test_nom_de_depot_avec_metacaracteres_refuse(self, tmp_path: Path) -> None:
+        repo = _init_repo(tmp_path / "banc")
+        _, sha = creer_branche_commande(repo, "cmd-rv")
+        calc = _init_repo(tmp_path / "calc")
+        depot = self._depot(
+            repo, nom="banc;touch x", reseau="aucun",
+            voisins={"calc": VoisinDepot(nom="calc", chemin=calc)},
+        )
+        with pytest.raises(ConfigurationInvalide):
+            self._executer(depot, sha)
+
+    def test_voisin_sous_dossier_git_refuse(self, tmp_path: Path) -> None:
+        repo = _init_repo(tmp_path / "banc")
+        _, sha = creer_branche_commande(repo, "cmd-rv")
+        calc = _init_repo(tmp_path / "calc")
+        sous = calc / "sous"
+        sous.mkdir()
+        depot = self._depot(repo, voisins={"calc": VoisinDepot(nom="calc", chemin=sous)})
+        with pytest.raises(ConfigurationInvalide):
+            self._executer(depot, sha)
+
+    def test_cle_et_nom_de_voisin_discordants_refuses(self, tmp_path: Path) -> None:
+        repo = _init_repo(tmp_path / "banc")
+        _, sha = creer_branche_commande(repo, "cmd-rv")
+        calc = _init_repo(tmp_path / "calc")
+        depot = self._depot(repo, voisins={"calc": VoisinDepot(nom="autre", chemin=calc)})
+        with pytest.raises(ConfigurationInvalide):
+            self._executer(depot, sha)
+
+    def test_voisins_en_doublon_refuses(self, tmp_path: Path) -> None:
+        repo = _init_repo(tmp_path / "banc")
+        _, sha = creer_branche_commande(repo, "cmd-rv")
+        calc = _init_repo(tmp_path / "calc")
+        depot = self._depot(repo, voisins={
+            "calc": VoisinDepot(nom="calc", chemin=calc),
+            "calc2": VoisinDepot(nom="calc2", chemin=calc),
+        })
+        with pytest.raises(ConfigurationInvalide):
+            self._executer(depot, sha)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import shlex
 import signal
 import subprocess
 import threading
@@ -15,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from atelier.branches import nom_branche_commande, ref_branche_commande, resoudre_ref
-from atelier.config import Config, DepotDeclare
+from atelier.config import Config, DepotDeclare, verifier_depot_pour_execution
 from atelier.erreurs import BailPerdu, ConfigurationInvalide, ErreurBranche, ErreurVerification
 
 SCHEMA_VERIFICATION_VERSION = 1
@@ -91,6 +92,7 @@ def executer_enclume(
             details={"commande_id": commande_id},
         )
 
+    verifier_depot_pour_execution(depot)
     nom_test = str(plan["tests"])
     if nom_test not in depot.tests:
         raise ErreurVerification(
@@ -143,7 +145,7 @@ def executer_enclume(
                     code="VOISIN_HEAD_INTROUVABLE",
                     details={"depot": depot.nom, "voisin": nom_voisin, "chemin": str(voisin.chemin)},
                 ) from exc
-        commande_enclume = f"cd {depot.nom} && {commande_test}"
+        commande_enclume = f"cd {shlex.quote(depot.nom)} && {commande_test}"
     else:
         commande_enclume = commande_test
 
