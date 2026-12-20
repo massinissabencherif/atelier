@@ -7,7 +7,7 @@ Forge, vérification dans l'Enclume, acceptation par Massi (Touch ID). Conceptio
 ## Architecture (livraisons 1, 2 et 3a — noyau, fabrication, acceptation et interface Trône)
 
 - `atelier.erreurs` : erreurs structurées `{code, message, details}` (`TRANSITION_INTERDITE`, `REVISION_PERIMEE`, `BAIL_PERDU`, `PLAN_INVALIDE`, `ERREUR_QUOTAS`, `ERREUR_BRANCHE`, `ERREUR_DELEGATION`, `ERREUR_VERIFICATION`, `ERREUR_SIGNATURE`, `ERREUR_INTEGRATION`, `COMMANDE_INTROUVABLE`, etc.).
-- `atelier.config` : chargement et validation stricte de `~/.labo-ia/atelier/config.toml` (`ATELIER_CONFIG` pour les tests ; binaires `binaire_claude`, `binaire_ia_delegue`, `binaire_banc`, `binaire_signataire`, `binaire_ssh_keygen`, clé publique et principal de signature) et `~/.labo-ia/atelier/depots.toml` (`[depots.<nom>]`).
+- `atelier.config` : chargement et validation stricte de `~/.labo-ia/atelier/config.toml` (`ATELIER_CONFIG` pour les tests ; binaires `binaire_claude`, `binaire_ia_delegue`, `binaire_banc`, `binaire_signataire`, `binaire_ssh_keygen`, clé publique et principal de signature) et `~/.labo-ia/atelier/depots.toml` (`[depots.<nom>]` et section facultative `[depots.<nom>.voisins]`).
 - `atelier.etats` : machine à états exhaustive (`Etat`, `TRANSITIONS`, `valider_transition`), conforme à la conception et à son additif du 2026-12-18 (incluant `en_fabrication -> en_attente` sur quota dépassé / Vigie injoignable).
 - `atelier.stockage` : écritures atomiques (`tmp` + `fsync` + `os.replace`), verrous `fcntl` par commande, par dépôt et verrou global de création (`.cles-creation.json`), `commande.json` avec révision/CAS, outbox durable (`.outbox/`) réconciliée de façon idempotente vers `journal.jsonl` et les Archives, baux avec statut `demarrage` (délai de grâce 30 s) puis `actif` (`pid` + heure de départ + jeton), `recuperer_interrompues()` et clés d'idempotence `<id>:<révision>:<action>`.
 - `atelier.plan` : schéma JSON v1 et validateur strict de `plan.json` (dépôts, agents, tests nommés, cartouches connues, chemins relatifs sans `..`, sans lien symbolique, sans chemin absolu, 1 à 6 tâches, délais ≤ 90 min).
@@ -15,7 +15,7 @@ Forge, vérification dans l'Enclume, acceptation par Massi (Touch ID). Conceptio
 - `atelier.quotas` : lecture de la Vigie (`/api/usage`) et règle des 70 % sur la fenêtre de 5 h (bascule vers l'autre agent si disponible, sinon `en_attente` avec motif ; Vigie injoignable → `en_attente` « quotas inconnus »).
 - `atelier.branches` : gestion de `atelier/<id>` depuis `base_sha` (tête de `main`), vérification d'ascendance (`merge-base --is-ancestor`), contrôle strict des `fichiers_autorises` (sans renommage caché ni lien symbolique) et avance atomique par comparaison-échange (`git update-ref <ref> <nouveau> <attendu>`).
 - `atelier.fabrication` : plan normal après spec validée (sous bail), délégations `ia-delegue` en sous-processus avec arrêt immédiat sur perte de bail, lecture de `resultat.json`, reprise exacte à la tâche en cours (`passes/<n>/etat_passe.json`), relecture croisée (`--lecture`, verdict exact `VERDICT: bloquants=<N>` ou `inconnu`) et au plus une passe de correction.
-- `atelier.verification` : exécution dans l'Enclume (`enclume.client.lancer`) sur la tête de `atelier/<id>` (ou sur un commit exact de fusion lors du retest d'acceptation) avec commande de test nommée, image, réseau et limites déclarés, distinction explicite entre `infrastructure_en_echec` (`echec`) et échec des tests (`livree` signalée sur la carte), plus comparaison au Banc (`banc comparer`) si une cartouche est déclarée pour le dépôt.
+- `atelier.verification` : exécution dans l'Enclume (`enclume.client.lancer`) sur la tête de `atelier/<id>` (ou sur un commit exact de fusion lors du retest d'acceptation) avec commande de test nommée, image, réseau, limites et éventuels dépôts voisins (`cible=<nom>`, commits exacts résolus et tracés dans `voisins`), distinction explicite entre `infrastructure_en_echec` (`echec`) et échec des tests (`livree` signalée sur la carte), plus comparaison au Banc (`banc comparer`) si une cartouche est déclarée pour le dépôt.
 - `atelier.livraison` & `atelier.mesures` : rédaction de la livraison (`passes/<n>/livraison.json` et `passes/<n>/livraison.md`), calcul des mesures par commande (`mesures.json`, incluant `accepte_premier_passage`) et agrégation médiane / p90 / taux d'échec (section 6).
 - `atelier.signature` : signature Touch ID de la décision d'acceptation dans l'espace de noms `forge-atelier` via le signataire configuré (`~/.local/bin/forge-signer -Y sign -U -n forge-atelier -f <clé publique>`, délai 60 s, groupe de processus tué au délai) sur le JSON canonique sans saut de ligne final, et vérification par `ssh-keygen -Y verify -n forge-atelier -O verify-time=…` avec un `allowed_signers` construit depuis `config.toml`.
 - `atelier.acceptation` : acceptation transactionnelle sous verrou par dépôt et bail : vérification `livree` et tête de `atelier/<id>` = `head_sha` livré avant signature, signature Touch ID, worktree temporaire (`git fetch origin main`, `git merge --no-ff --no-commit`, commit de fusion `<titre> (<id>)`), retest dans l'Enclume du commit exact, push explicite `<merge_sha>:refs/heads/main`, gestion des conflits (`conflit`), pannes réseau (`push_en_attente` + `reessayer`), mise à jour conditionnelle du `main` local (seulement s'il était sur `base`), et reprise exacte sur bail expiré via `passes/<n>/intention_integration.json` (avec vérification préalable du remote).
@@ -65,6 +65,12 @@ unit = "pytest -q"
 duree_s = 600
 memoire_mo = 2048
 cpus = 1.0
+
+# Dépôts voisins optionnels envoyés dans l'Enclume à côté du dépôt
+# (utile pour les dépendances locales `[tool.uv.sources]` par chemin relatif `../<voisin>`) :
+# [depots.banc.voisins]
+# calculateur = "~/Desktop/calculateur"                               # forme courte = visibilité "public"
+# enclume = { chemin = "~/Desktop/enclume", visibilite = "public" }   # forme longue ("prive" interdit si reseau = "paquets")
 ```
 
 ## Interface pour le Trône (`atelier.interface`)

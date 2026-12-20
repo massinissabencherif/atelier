@@ -11,8 +11,8 @@ from typing import Any
 import pytest
 
 from atelier.branches import creer_branche_commande, tete_main
-from atelier.config import Config, DepotDeclare, LimitesDepot
-from atelier.erreurs import ErreurBranche
+from atelier.config import Config, DepotDeclare, LimitesDepot, VoisinDepot
+from atelier.erreurs import ConfigurationInvalide, ErreurBranche, ErreurVerification
 from atelier.livraison import (
     construire_carte_livraison,
     construire_contexte_livraison,
@@ -124,6 +124,7 @@ class TestVerificationEnclumeEtBanc:
         assert appels[0]["cpus"] == 2.0
         assert appels[0]["sources"][0].depot == repo
         assert appels[0]["sources"][0].ref == "atelier/cmd-v1"
+        assert appels[0]["sources"][0].cible == "."
 
         assert res["statut"] == "reussi"
         assert res["reussi"] is True
@@ -131,6 +132,124 @@ class TestVerificationEnclumeEtBanc:
         assert res["infrastructure_en_echec"] is False
         assert res["ident_enclume"] == "enc-42"
         assert res["erreur"] is None
+        assert res["voisins"] == {}
+
+    def test_enclume_avec_voisins_sources_cibles_cd_et_sha(self, tmp_path: Path) -> None:
+        repo_banc = _init_repo(tmp_path / "banc")
+        repo_calc = _init_repo(tmp_path / "calculateur")
+        # Placer le voisin calculateur sur une branche courante distincte de main
+        _git(repo_calc, "checkout", "-b", "branche-locale")
+        (repo_calc / "calc.py").write_text("VAL = 2\n", encoding="utf-8")
+        _git(repo_calc, "add", "calc.py")
+        _git(repo_calc, "commit", "-m", "commit sur branche locale")
+        sha_calc_main = _git(repo_calc, "rev-parse", "main")
+        sha_calc = _git(repo_calc, "rev-parse", "HEAD")
+        assert sha_calc != sha_calc_main
+
+        repo_encl = _init_repo(tmp_path / "enclume")
+        sha_encl = _git(repo_encl, "rev-parse", "HEAD")
+        _, sha_banc = creer_branche_commande(repo_banc, "cmd-voisins")
+
+        depot = DepotDeclare(
+            nom="banc",
+            chemin=repo_banc,
+            visibilite="public",
+            tests={"unit": "pytest -q"},
+            image="python",
+            reseau="paquets",
+            limites=LimitesDepot(duree_s=300, memoire_mo=1024, cpus=1.0),
+            voisins={
+                "enclume": VoisinDepot(nom="enclume", chemin=repo_encl, visibilite="public"),
+                "calculateur": VoisinDepot(nom="calculateur", chemin=repo_calc, visibilite="public"),
+            },
+        )
+
+        appels: list[dict[str, Any]] = []
+
+        def _faux_enclume(**kwargs: Any) -> ResultatEnclume:
+            appels.append(kwargs)
+            return ResultatEnclume(code=0, ident="enc-v", dossier=None, sortie="5 passed\n", erreur=None)
+
+        cfg = _config_minimale(tmp_path, depot)
+        verif = verifier_passe(
+            config=cfg,
+            commande_id="cmd-voisins",
+            depot=depot,
+            plan={"tests": "unit"},
+            numero_passe=1,
+            base_sha=sha_banc,
+            head_sha=sha_banc,
+            lanceur_enclume=_faux_enclume,
+        )
+
+        assert len(appels) == 1
+        assert appels[0]["commande"] == "cd banc && pytest -q"
+        sources = appels[0]["sources"]
+        assert len(sources) == 3
+        assert sources[0].depot == repo_banc
+        assert sources[0].ref == "atelier/cmd-voisins"
+        assert sources[0].cible == "banc"
+        assert sources[1].depot == repo_calc
+        assert sources[1].ref == sha_calc
+        assert sources[1].cible == "calculateur"
+        assert sources[2].depot == repo_encl
+        assert sources[2].ref == sha_encl
+        assert sources[2].cible == "enclume"
+
+        attendu_voisins = {"calculateur": sha_calc, "enclume": sha_encl}
+        assert verif["tests"]["voisins"] == attendu_voisins
+        assert verif["voisins"] == attendu_voisins
+        assert verif["tests"]["commande"] == "cd banc && pytest -q"
+
+    def test_enclume_voisin_sans_commit_ou_prive_avec_paquets_refuse(self, tmp_path: Path) -> None:
+        repo_banc = _init_repo(tmp_path / "banc")
+        _, sha_banc = creer_branche_commande(repo_banc, "cmd-v-err")
+
+        # 1. Voisin git vide (HEAD introuvable)
+        repo_vide = tmp_path / "vide"
+        repo_vide.mkdir()
+        _git(repo_vide, "init", "-b", "main")
+        depot_vide = DepotDeclare(
+            nom="banc",
+            chemin=repo_banc,
+            visibilite="public",
+            tests={"unit": "pytest -q"},
+            image="python",
+            reseau="aucun",
+            limites=LimitesDepot(),
+            voisins={"vide": VoisinDepot(nom="vide", chemin=repo_vide, visibilite="public")},
+        )
+        with pytest.raises(ErreurVerification) as exc_head:
+            executer_enclume(
+                commande_id="cmd-v-err",
+                depot=depot_vide,
+                plan={"tests": "unit"},
+                head_sha_attendu=sha_banc,
+                lanceur_enclume=lambda **_kw: ResultatEnclume(0, "id", None, "ok", None),
+            )
+        assert exc_head.value.code == "VOISIN_HEAD_INTROUVABLE"
+        assert "vide" in exc_head.value.message
+
+        # 2. Défense en profondeur : voisin privé + réseau paquets construit en Python
+        repo_prive = _init_repo(tmp_path / "prive")
+        depot_prive_v = DepotDeclare(
+            nom="banc",
+            chemin=repo_banc,
+            visibilite="public",
+            tests={"unit": "pytest -q"},
+            image="python",
+            reseau="paquets",
+            limites=LimitesDepot(),
+            voisins={"secret": VoisinDepot(nom="secret", chemin=repo_prive, visibilite="prive")},
+        )
+        with pytest.raises(ConfigurationInvalide):
+            executer_enclume(
+                commande_id="cmd-v-err",
+                depot=depot_prive_v,
+                plan={"tests": "unit"},
+                head_sha_attendu=sha_banc,
+                lanceur_enclume=lambda **_kw: ResultatEnclume(0, "id", None, "ok", None),
+            )
 
     def test_distinction_echec_tests_vs_panne_infrastructure(self, tmp_path: Path) -> None:
         repo = _init_repo(tmp_path / "repo")
@@ -308,6 +427,65 @@ class TestLivraisonEtMesures:
         assert "atelier/cmd-1" in md
         assert "Tout est vert et conforme." in md
         assert "10 passed" in md
+        assert "Dépôts voisins" not in md
+
+    def test_carte_et_resume_affichent_sha_voisins(self) -> None:
+        sha_calc = "a" * 40
+        sha_encl = "b" * 40
+        cmd = {"id": "cmd-v", "titre": "Tests banc", "depot": "banc", "voie": "rapide", "passes_count": 1}
+        etat_passe = {
+            "passe": 1,
+            "branche": "atelier/cmd-v",
+            "base_sha": "1" * 40,
+            "head_sha": "2" * 40,
+            "taches": [],
+            "relecture": {"agent_effectif": "codex", "bloquants": 0, "duree_s": 2.0, "jetons": 500},
+            "correction": None,
+            "durees_etapes_s": {"fabrication": 5.0},
+            "jetons_par_agent": {"codex": 500},
+        }
+        verif = {
+            "voisins": {"calculateur": sha_calc, "enclume": sha_encl},
+            "tests": {
+                "nom": "unit",
+                "commande": "cd banc && pytest -q",
+                "image": "python",
+                "reseau": "paquets",
+                "statut": "reussi",
+                "reussi": True,
+                "code": 0,
+                "duree_s": 2.5,
+                "sortie": "4 passed",
+                "sortie_tronquee": False,
+                "infrastructure_en_echec": False,
+                "erreur": None,
+                "voisins": {"calculateur": sha_calc, "enclume": sha_encl},
+            },
+            "banc": {"statut": "non_applicable", "cartouche": None, "verdict": None},
+            "duree_totale_s": 2.5,
+        }
+        arch = {
+            "schema_version": 1,
+            "resume": "OK avec voisins.",
+            "points_attention": [],
+            "verdict_architecte": "pret",
+            "recommandation": "Accepter.",
+        }
+        ctx = construire_contexte_livraison(commande=cmd, etat_passe=etat_passe, verification=verif)
+        assert ctx["tests"]["voisins"] == {"calculateur": sha_calc, "enclume": sha_encl}
+
+        carte = construire_carte_livraison(
+            commande=cmd,
+            etat_passe=etat_passe,
+            verification=verif,
+            livraison_architecte=arch,
+        )
+        assert carte["tests"]["voisins"] == {"calculateur": sha_calc, "enclume": sha_encl}
+
+        md = rendre_livraison_markdown(carte)
+        assert "Dépôts voisins" in md
+        assert f"`calculateur` @ `{sha_calc}`" in md
+        assert f"`enclume` @ `{sha_encl}`" in md
 
     def test_mesures_commande_et_agregation_mediane_p90_taux_echec(self, tmp_path: Path) -> None:
         dossier = tmp_path / "cmd-m1"
@@ -359,3 +537,74 @@ class TestLivraisonEtMesures:
         assert ag["duree_totale_mediane_s"] == 200.0
         assert ag["duree_totale_p90_s"] == 280.0
         assert ag["jetons_par_agent_total"] == {"antigravity": 1500, "codex": 800}
+
+
+class TestRevalidationExecution:
+    """Relecture Codex : la validation de la configuration est rejouée juste avant l'Enclume."""
+
+    def _executer(self, depot: DepotDeclare, sha: str) -> list[dict[str, Any]]:
+        appels: list[dict[str, Any]] = []
+
+        def _faux(**kw: Any) -> ResultatEnclume:
+            appels.append(kw)
+            return ResultatEnclume(0, "id", None, "ok", None)
+
+        executer_enclume(
+            commande_id="cmd-rv", depot=depot, plan={"tests": "unit"},
+            head_sha_attendu=sha, lanceur_enclume=_faux,
+        )
+        return appels
+
+    def _depot(self, repo: Path, **kw: Any) -> DepotDeclare:
+        base: dict[str, Any] = dict(
+            nom="banc", chemin=repo, visibilite="public", tests={"unit": "pytest -q"},
+            image="python", reseau="paquets", limites=LimitesDepot(),
+        )
+        base.update(kw)
+        return DepotDeclare(**base)
+
+    def test_depot_principal_prive_avec_paquets_refuse(self, tmp_path: Path) -> None:
+        repo = _init_repo(tmp_path / "banc")
+        _, sha = creer_branche_commande(repo, "cmd-rv")
+        with pytest.raises(ConfigurationInvalide):
+            self._executer(self._depot(repo, visibilite="prive"), sha)
+
+    def test_nom_de_depot_avec_metacaracteres_refuse(self, tmp_path: Path) -> None:
+        repo = _init_repo(tmp_path / "banc")
+        _, sha = creer_branche_commande(repo, "cmd-rv")
+        calc = _init_repo(tmp_path / "calc")
+        depot = self._depot(
+            repo, nom="banc;touch x", reseau="aucun",
+            voisins={"calc": VoisinDepot(nom="calc", chemin=calc)},
+        )
+        with pytest.raises(ConfigurationInvalide):
+            self._executer(depot, sha)
+
+    def test_voisin_sous_dossier_git_refuse(self, tmp_path: Path) -> None:
+        repo = _init_repo(tmp_path / "banc")
+        _, sha = creer_branche_commande(repo, "cmd-rv")
+        calc = _init_repo(tmp_path / "calc")
+        sous = calc / "sous"
+        sous.mkdir()
+        depot = self._depot(repo, voisins={"calc": VoisinDepot(nom="calc", chemin=sous)})
+        with pytest.raises(ConfigurationInvalide):
+            self._executer(depot, sha)
+
+    def test_cle_et_nom_de_voisin_discordants_refuses(self, tmp_path: Path) -> None:
+        repo = _init_repo(tmp_path / "banc")
+        _, sha = creer_branche_commande(repo, "cmd-rv")
+        calc = _init_repo(tmp_path / "calc")
+        depot = self._depot(repo, voisins={"calc": VoisinDepot(nom="autre", chemin=calc)})
+        with pytest.raises(ConfigurationInvalide):
+            self._executer(depot, sha)
+
+    def test_voisins_en_doublon_refuses(self, tmp_path: Path) -> None:
+        repo = _init_repo(tmp_path / "banc")
+        _, sha = creer_branche_commande(repo, "cmd-rv")
+        calc = _init_repo(tmp_path / "calc")
+        depot = self._depot(repo, voisins={
+            "calc": VoisinDepot(nom="calc", chemin=calc),
+            "calc2": VoisinDepot(nom="calc2", chemin=calc),
+        })
+        with pytest.raises(ConfigurationInvalide):
+            self._executer(depot, sha)

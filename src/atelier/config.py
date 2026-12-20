@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import os
 import re
+import subprocess
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -50,9 +51,11 @@ _CLES_DEPOT = frozenset(
         "reseau",
         "limites",
         "cartouche",
+        "voisins",
     }
 )
 _CLES_LIMITES = frozenset({"duree_s", "memoire_mo", "cpus"})
+_CLES_VOISIN = frozenset({"chemin", "visibilite"})
 
 
 @dataclass(frozen=True)
@@ -62,6 +65,15 @@ class LimitesDepot:
     duree_s: int = 600
     memoire_mo: int = 2048
     cpus: float = 1.0
+
+
+@dataclass(frozen=True)
+class VoisinDepot:
+    """Déclaration validée d'un dépôt voisin envoyé dans l'Enclume à côté du dépôt."""
+
+    nom: str
+    chemin: Path
+    visibilite: str = "public"  # "public" | "prive"
 
 
 @dataclass(frozen=True)
@@ -76,6 +88,7 @@ class DepotDeclare:
     reseau: str  # "aucun" | "paquets"
     limites: LimitesDepot
     cartouche: str | None = None
+    voisins: dict[str, VoisinDepot] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -192,6 +205,195 @@ def _valider_limites(brut: Any, nom_depot: str) -> LimitesDepot:
     return LimitesDepot(duree_s=duree_s, memoire_mo=memoire_mo, cpus=cpus_val)
 
 
+def _memes_chemins(a: Path, b: Path) -> bool:
+    if a == b:
+        return True
+    if a.exists() and b.exists():
+        try:
+            return os.path.samefile(a, b)
+        except OSError:
+            return False
+    return False
+
+
+def _normaliser_visibilite(valeur: Any, contexte: str, *, champ: str = "visibilite") -> str:
+    vis_brute = _verifier_chaine_non_vide(valeur, champ, contexte)
+    if vis_brute == "public":
+        return "public"
+    if vis_brute in ("prive", "privé"):
+        return "prive"
+    raise ConfigurationInvalide(
+        f"{contexte} : visibilité invalide {vis_brute!r} (attendu : public ou prive)",
+        details={"champ": champ, "visibilite": vis_brute},
+    )
+
+
+def _verifier_depot_git_existant(chemin: Path, contexte: str) -> None:
+    if not chemin.is_dir():
+        raise ConfigurationInvalide(
+            f"{contexte} : le chemin {chemin} n'existe pas ou n'est pas un dossier",
+            details={"chemin": str(chemin)},
+        )
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(chemin), "rev-parse", "--show-toplevel"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ConfigurationInvalide(
+            f"{contexte} : impossible de vérifier le dépôt git {chemin} : {exc}",
+            details={"chemin": str(chemin)},
+        ) from exc
+    if res.returncode != 0 or not res.stdout.strip():
+        raise ConfigurationInvalide(
+            f"{contexte} : {chemin} n'est pas un dépôt git existant",
+            details={"chemin": str(chemin), "stderr": res.stderr.strip()},
+        )
+    racine = Path(res.stdout.strip()).resolve()
+    if not _memes_chemins(racine, chemin):
+        raise ConfigurationInvalide(
+            f"{contexte} : {chemin} n'est pas la racine d'un dépôt git (racine trouvée : {racine})",
+            details={"chemin": str(chemin), "racine": str(racine)},
+        )
+
+
+def verifier_depot_pour_execution(depot: "DepotDeclare") -> None:
+    """Rejoue la validation de la configuration juste avant l'Enclume (objets chargés ou instanciés directement).
+
+    Défense en profondeur : nom sûr, aucune source privée avec le réseau « paquets », voisins à la racine exacte
+    d'un dépôt git, sans doublon et sous leur propre nom.
+    """
+    contexte = f"dépôt {depot.nom!r}"
+    if not isinstance(depot.nom, str) or not _NOM_DEPOT.fullmatch(depot.nom):
+        raise ConfigurationInvalide(f"nom de dépôt invalide {depot.nom!r}", details={"depot": str(depot.nom)})
+    if depot.reseau == "paquets" and depot.visibilite != "public":
+        raise ConfigurationInvalide(
+            f"{contexte} : un dépôt privé ne peut pas utiliser le réseau 'paquets'",
+            details={"depot": depot.nom, "visibilite": depot.visibilite, "reseau": depot.reseau},
+        )
+    chemins_vus: list[tuple[str, Path]] = [(depot.nom, Path(depot.chemin))]
+    for cle, voisin in (depot.voisins or {}).items():
+        ctx = f"{contexte} (voisin {cle!r})"
+        if not isinstance(cle, str) or not _NOM_DEPOT.fullmatch(cle) or voisin.nom != cle or cle == depot.nom:
+            raise ConfigurationInvalide(
+                f"{ctx} : nom de voisin invalide ou discordant ({voisin.nom!r})",
+                details={"depot": depot.nom, "voisin": str(cle)},
+            )
+        if voisin.visibilite not in ("public", "prive"):
+            raise ConfigurationInvalide(f"{ctx} : visibilité invalide {voisin.visibilite!r}",
+                                        details={"depot": depot.nom, "voisin": cle})
+        if depot.reseau == "paquets" and voisin.visibilite != "public":
+            raise ConfigurationInvalide(
+                f"{ctx} : voisin privé interdit avec le réseau 'paquets'",
+                details={"depot": depot.nom, "voisin": cle, "reseau": depot.reseau},
+            )
+        chemin = Path(voisin.chemin)
+        _verifier_depot_git_existant(chemin, ctx)
+        for autre, autre_chemin in chemins_vus:
+            if _memes_chemins(chemin, autre_chemin):
+                raise ConfigurationInvalide(
+                    f"{ctx} : doublon, même dépôt git que {autre!r}",
+                    details={"depot": depot.nom, "voisin": cle, "autre": autre},
+                )
+        chemins_vus.append((cle, chemin))
+
+
+def _valider_voisins(
+    brut: Any,
+    *,
+    nom_depot: str,
+    chemin_depot: Path,
+    reseau: str,
+) -> dict[str, VoisinDepot]:
+    if brut is None:
+        return {}
+    if not isinstance(brut, dict):
+        raise ConfigurationInvalide(
+            f"dépôt {nom_depot!r} : 'voisins' doit être une table",
+            details={"depot": nom_depot},
+        )
+    voisins: dict[str, VoisinDepot] = {}
+    for nom_voisin, valeur in brut.items():
+        if not isinstance(nom_voisin, str) or not _NOM_DEPOT.fullmatch(nom_voisin):
+            raise ConfigurationInvalide(
+                f"dépôt {nom_depot!r} : nom de voisin invalide {nom_voisin!r}",
+                details={"depot": nom_depot, "voisin": nom_voisin},
+            )
+        if nom_voisin == nom_depot:
+            raise ConfigurationInvalide(
+                f"dépôt {nom_depot!r} : un voisin ne peut pas porter le nom du dépôt lui-même ({nom_voisin!r})",
+                details={"depot": nom_depot, "voisin": nom_voisin},
+            )
+        contexte = f"dépôt {nom_depot!r} (voisin {nom_voisin!r})"
+        if isinstance(valeur, str):
+            chemin_str = _verifier_chaine_non_vide(valeur, f"voisins.{nom_voisin}", contexte)
+            visibilite = "public"
+        elif isinstance(valeur, dict):
+            inconnues = set(valeur.keys()) - _CLES_VOISIN
+            if inconnues:
+                raise ConfigurationInvalide(
+                    f"{contexte} : clés inconnues {sorted(inconnues)}",
+                    details={"depot": nom_depot, "voisin": nom_voisin, "cles_inconnues": sorted(inconnues)},
+                )
+            chemin_str = _verifier_chaine_non_vide(
+                valeur.get("chemin"), f"voisins.{nom_voisin}.chemin", contexte
+            )
+            visibilite = (
+                _normaliser_visibilite(
+                    valeur["visibilite"], contexte, champ=f"voisins.{nom_voisin}.visibilite"
+                )
+                if "visibilite" in valeur
+                else "public"
+            )
+        else:
+            raise ConfigurationInvalide(
+                f"{contexte} : chemin ou table {{ chemin, visibilite }} attendu",
+                details={"depot": nom_depot, "voisin": nom_voisin},
+            )
+
+        chemin_voisin = Path(chemin_str).expanduser().resolve()
+        _verifier_depot_git_existant(chemin_voisin, contexte)
+
+        if _memes_chemins(chemin_voisin, chemin_depot):
+            raise ConfigurationInvalide(
+                f"{contexte} : doublon détecté, le voisin {nom_voisin!r} pointe vers le dépôt lui-même ({chemin_voisin})",
+                details={"depot": nom_depot, "voisin": nom_voisin, "chemin": str(chemin_voisin)},
+            )
+        for autre_nom, autre_voisin in voisins.items():
+            if _memes_chemins(chemin_voisin, autre_voisin.chemin):
+                raise ConfigurationInvalide(
+                    f"{contexte} : doublon détecté, le voisin {nom_voisin!r} pointe vers le même dépôt git que {autre_nom!r} ({chemin_voisin})",
+                    details={
+                        "depot": nom_depot,
+                        "voisin": nom_voisin,
+                        "doublon_de": autre_nom,
+                        "chemin": str(chemin_voisin),
+                    },
+                )
+
+        if reseau == "paquets" and visibilite != "public":
+            raise ConfigurationInvalide(
+                f"{contexte} : le voisin privé {nom_voisin!r} est interdit avec le réseau 'paquets' (tous les voisins doivent être publics)",
+                details={
+                    "depot": nom_depot,
+                    "voisin": nom_voisin,
+                    "visibilite": visibilite,
+                    "reseau": reseau,
+                },
+            )
+
+        voisins[nom_voisin] = VoisinDepot(
+            nom=nom_voisin,
+            chemin=chemin_voisin,
+            visibilite=visibilite,
+        )
+    return voisins
+
+
 def _valider_depot(nom: str, brut: Any) -> DepotDeclare:
     contexte = f"dépôt {nom!r}"
     if not isinstance(nom, str) or not _NOM_DEPOT.fullmatch(nom):
@@ -211,16 +413,7 @@ def _valider_depot(nom: str, brut: Any) -> DepotDeclare:
     chemin_str = _verifier_chaine_non_vide(brut.get("chemin"), "chemin", contexte)
     chemin = Path(chemin_str).expanduser().resolve()
 
-    vis_brute = _verifier_chaine_non_vide(brut.get("visibilite"), "visibilite", contexte)
-    if vis_brute == "public":
-        visibilite = "public"
-    elif vis_brute in ("prive", "privé"):
-        visibilite = "prive"
-    else:
-        raise ConfigurationInvalide(
-            f"{contexte} : visibilité invalide {vis_brute!r} (attendu : public ou prive)",
-            details={"depot": nom, "visibilite": vis_brute},
-        )
+    visibilite = _normaliser_visibilite(brut.get("visibilite"), contexte)
 
     image = _verifier_chaine_non_vide(brut.get("image"), "image", contexte)
     if not _IMAGE.fullmatch(image):
@@ -267,6 +460,12 @@ def _valider_depot(nom: str, brut: Any) -> DepotDeclare:
             )
 
     limites = _valider_limites(brut.get("limites"), nom)
+    voisins = _valider_voisins(
+        brut.get("voisins"),
+        nom_depot=nom,
+        chemin_depot=chemin,
+        reseau=reseau,
+    )
 
     return DepotDeclare(
         nom=nom,
@@ -277,6 +476,7 @@ def _valider_depot(nom: str, brut: Any) -> DepotDeclare:
         reseau=reseau,
         limites=limites,
         cartouche=cartouche,
+        voisins=voisins,
     )
 
 

@@ -1,6 +1,13 @@
 """L'Atelier de commandes de la Forge."""
 
-from atelier.config import Config, DepotDeclare, LimitesDepot, charger_config, charger_depots
+from atelier.config import (
+    Config,
+    DepotDeclare,
+    LimitesDepot,
+    VoisinDepot,
+    charger_config,
+    charger_depots,
+)
 from atelier.erreurs import (
     BailPerdu,
     CommandeIntrouvable,
@@ -63,6 +70,7 @@ __all__ = [
     "RevisionPerimee",
     "TRANSITIONS",
     "TransitionInterdite",
+    "VoisinDepot",
     "abandonner",
     "accepter",
     "attendre_etape",

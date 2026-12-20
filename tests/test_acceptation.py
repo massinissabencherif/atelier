@@ -1088,3 +1088,48 @@ class TestPushEnAttenteRepriseEtConcurrence:
         assert fin["etat"] == "conflit"
         assert _git(bare, "rev-parse", "refs/heads/main") == sha_autre
 
+    def test_retest_acceptation_envoie_voisins_et_enregistre_sha(self, tmp_path: Path) -> None:
+        env = _preparer_env_acceptation(tmp_path)
+        cfg: Config = env["config"]
+        cid: str = env["commande_id"]
+        local: Path = env["local"]
+
+        # Préparer un dépôt voisin git et l'ajouter à depots.toml puis recharger la config
+        voisin = tmp_path / "calculateur"
+        voisin.mkdir()
+        _git(voisin, "init", "-b", "main")
+        _configurer_git_local(voisin)
+        (voisin / "calc.py").write_text("X = 42\n", encoding="utf-8")
+        _git(voisin, "add", ".")
+        _git(voisin, "commit", "-m", "init voisin")
+        sha_voisin = _git(voisin, "rev-parse", "HEAD")
+
+        depots_toml = cfg.fichier_depots
+        depots_toml.write_text(
+            depots_toml.read_text(encoding="utf-8")
+            + f'\n[depots.trone.voisins]\ncalculateur = "{voisin}"\n',
+            encoding="utf-8",
+        )
+        cfg_avec_voisins = charger_config(env["config_path"])
+
+        appels: list[dict[str, Any]] = []
+        fin = accepter(cid, config=cfg_avec_voisins, lanceur_enclume=_retest_ok_capture(appels))
+
+        assert fin["etat"] == "acceptee"
+        assert len(appels) == 1
+        assert appels[0]["commande"] == "cd trone && pytest -q"
+        sources = appels[0]["sources"]
+        assert len(sources) == 2
+        assert sources[0].depot == local.resolve()
+        assert sources[0].ref == fin["merge_sha"]
+        assert sources[0].cible == "trone"
+        assert sources[1].depot == voisin.resolve()
+        assert sources[1].ref == sha_voisin
+        assert sources[1].cible == "calculateur"
+
+        intention = charger_intention_integration(cfg_avec_voisins.dossier_commandes / cid, 1)
+        assert intention is not None
+        assert intention["retest"]["voisins"] == {"calculateur": sha_voisin}
+        journal = lire_journal(cfg_avec_voisins.dossier_commandes / cid)
+        assert journal[-1]["details"]["voisins"] == {"calculateur": sha_voisin}
+
