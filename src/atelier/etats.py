@@ -112,6 +112,7 @@ TRANSITIONS: dict[Etat, frozenset[Etat]] = {
         {
             Etat.ACCEPTEE,  # Réessayer push
             Etat.CONFLIT,
+            Etat.ECHEC,  # invariant de sécurité invalide lors d'une reprise
             Etat.ABANDONNEE,
         }
     ),

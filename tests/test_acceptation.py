@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from archives.registre import Registre
 
+import atelier.acceptation as acceptation_module
 from atelier.acceptation import (
     charger_intention_integration,
     chemin_intention_integration,
@@ -21,12 +22,19 @@ from atelier.acceptation import (
     construire_intention_initiale,
     ref_integration_commande,
 )
-from atelier.branches import branche_existe, creer_branche_commande, nom_branche_commande, resoudre_ref
+from atelier.branches import (
+    branche_existe,
+    creer_branche_commande,
+    nom_branche_commande,
+    ref_branche_commande,
+    resoudre_ref,
+)
 from atelier.config import Config, charger_config
 from atelier.erreurs import ErreurAtelier, ErreurIntegration, ErreurSignature, TransitionInterdite
 from atelier.etats import Etat
 from atelier.noyau import (
     accepter,
+    abandonner,
     commander,
     etat,
     reessayer,
@@ -381,6 +389,22 @@ class TestAcceptationComplete:
 
 
 class TestAcceptationRefusConflitsEtEchecs:
+    def test_tuple_livraison_incomplet_refuse_avant_signature(self, tmp_path: Path) -> None:
+        env = _preparer_env_acceptation(tmp_path)
+        cfg: Config = env["config"]
+        cid: str = env["commande_id"]
+        chemin_livraison = cfg.dossier_commandes / cid / "passes" / "1" / "livraison.json"
+        livraison = json.loads(chemin_livraison.read_text(encoding="utf-8"))
+        livraison.pop("base_sha")
+        ecrire_json_atomique(chemin_livraison, livraison)
+
+        with pytest.raises(ErreurIntegration) as exc:
+            accepter(cid, config=cfg, lanceur_enclume=_retest_ok_capture([]))
+
+        assert exc.value.code == "LIVRAISON_INVALIDE"
+        assert not env["trace_signer"].exists()
+        assert _git(env["bare"], "rev-parse", "refs/heads/main") == env["base_sha"]
+
     def test_signature_refusee_laisse_livree_inchangee(self, tmp_path: Path) -> None:
         env = _preparer_env_acceptation(tmp_path, mode_signataire="refus")
         cfg: Config = env["config"]
@@ -520,6 +544,194 @@ class TestAcceptationRefusConflitsEtEchecs:
 
 
 class TestPushEnAttenteRepriseEtConcurrence:
+    def test_ref_deplacee_pendant_retest_passe_en_echec_sans_push(self, tmp_path: Path) -> None:
+        env = _preparer_env_acceptation(tmp_path)
+        cfg: Config = env["config"]
+        cid: str = env["commande_id"]
+        local: Path = env["local"]
+
+        def _deplacer_ref(_kwargs: dict[str, Any]) -> None:
+            _git(local, "update-ref", ref_branche_commande(cid), env["base_sha"])
+
+        fin = accepter(
+            cid,
+            config=cfg,
+            lanceur_enclume=_retest_ok_capture([], hook=_deplacer_ref),
+        )
+
+        assert fin["etat"] == "echec"
+        assert fin["etape_echec"] == "integration"
+        assert "tête" in fin["motif_echec"].lower()
+        assert _git(env["bare"], "rev-parse", "refs/heads/main") == env["base_sha"]
+
+    def test_tuple_livraison_altere_avant_reessai_passe_en_echec_sans_push(
+        self, tmp_path: Path
+    ) -> None:
+        env = _preparer_env_acceptation(tmp_path)
+        cfg: Config = env["config"]
+        cid: str = env["commande_id"]
+        bare: Path = env["bare"]
+        bare_off = tmp_path / "remote_tuple_off.git"
+
+        att = accepter(
+            cid,
+            config=cfg,
+            lanceur_enclume=_retest_ok_capture([], hook=lambda _k: bare.rename(bare_off)),
+        )
+        assert att["etat"] == "push_en_attente"
+        bare_off.rename(bare)
+
+        chemin_livraison = cfg.dossier_commandes / cid / "passes" / "1" / "livraison.json"
+        livraison = json.loads(chemin_livraison.read_text(encoding="utf-8"))
+        livraison["base_sha"] = env["head_sha"]
+        ecrire_json_atomique(chemin_livraison, livraison)
+
+        fin = reessayer(cid, config=cfg)
+
+        assert fin["etat"] == "echec"
+        assert fin["etape_echec"] == "integration"
+        assert _git(bare, "rev-parse", "refs/heads/main") == env["base_sha"]
+
+    def test_abandon_concurrent_attend_reessai_et_est_refuse(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        env = _preparer_env_acceptation(tmp_path)
+        cfg: Config = env["config"]
+        cid: str = env["commande_id"]
+        bare: Path = env["bare"]
+        bare_off = tmp_path / "remote_concurrence_off.git"
+
+        att = accepter(
+            cid,
+            config=cfg,
+            lanceur_enclume=_retest_ok_capture([], hook=lambda _k: bare.rename(bare_off)),
+        )
+        assert att["etat"] == "push_en_attente"
+        bare_off.rename(bare)
+
+        push_entame = threading.Event()
+        liberer_push = threading.Event()
+        git_original = acceptation_module._git
+
+        def _git_bloquant(depot: Path, args: list[str], *, timeout: int = 60):
+            if args[:2] == ["push", "origin"]:
+                push_entame.set()
+                assert liberer_push.wait(timeout=10)
+            return git_original(depot, args, timeout=timeout)
+
+        monkeypatch.setattr(acceptation_module, "_git", _git_bloquant)
+        resultat_reessai: list[dict[str, Any]] = []
+        erreurs_abandon: list[BaseException] = []
+
+        t_reessai = threading.Thread(target=lambda: resultat_reessai.append(reessayer(cid, config=cfg)))
+
+        def _abandonner() -> None:
+            try:
+                abandonner(cid, config=cfg)
+            except BaseException as exc:  # noqa: BLE001 - capturé pour assertion inter-thread
+                erreurs_abandon.append(exc)
+
+        t_reessai.start()
+        assert push_entame.wait(timeout=10)
+        t_abandon = threading.Thread(target=_abandonner)
+        t_abandon.start()
+        time.sleep(0.15)
+        assert t_abandon.is_alive(), "abandonner doit attendre la réservation du réessai"
+
+        liberer_push.set()
+        t_reessai.join(timeout=10)
+        t_abandon.join(timeout=10)
+
+        assert resultat_reessai and resultat_reessai[0]["etat"] == "acceptee"
+        assert len(erreurs_abandon) == 1
+        assert isinstance(erreurs_abandon[0], TransitionInterdite)
+
+    def test_push_reussi_crash_puis_main_descendant_conclut_acceptee(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        env = _preparer_env_acceptation(tmp_path)
+        cfg: Config = env["config"]
+        cid: str = env["commande_id"]
+        bare: Path = env["bare"]
+        bare_off = tmp_path / "remote_crash_off.git"
+
+        att = accepter(
+            cid,
+            config=cfg,
+            lanceur_enclume=_retest_ok_capture([], hook=lambda _k: bare.rename(bare_off)),
+        )
+        merge_sha = att["merge_sha_en_attente"]
+        bare_off.rename(bare)
+
+        finaliser_original = acceptation_module._finaliser_acceptation
+        monkeypatch.setattr(
+            acceptation_module,
+            "_finaliser_acceptation",
+            lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("crash après push")),
+        )
+        with pytest.raises(RuntimeError, match="crash après push"):
+            reessayer(cid, config=cfg)
+        assert _git(bare, "rev-parse", "refs/heads/main") == merge_sha
+        monkeypatch.setattr(acceptation_module, "_finaliser_acceptation", finaliser_original)
+
+        sha_descendant = _pousser_commit_concurrent(
+            bare,
+            tmp_path,
+            "clone_apres_crash",
+            "APRES.txt",
+            "suite\n",
+            "avance après intégration",
+        )
+        fin = reessayer(cid, config=cfg)
+
+        assert fin["etat"] == "acceptee"
+        assert fin["merge_sha"] == merge_sha
+        assert _git(bare, "rev-parse", "refs/heads/main") == sha_descendant
+
+    def test_chemin_worktree_journalise_avant_git_worktree_add(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        env = _preparer_env_acceptation(tmp_path)
+        cfg: Config = env["config"]
+        cid: str = env["commande_id"]
+        git_original = acceptation_module._git
+        ordre_verifie: list[bool] = []
+
+        def _git_verifie_journal(depot: Path, args: list[str], *, timeout: int = 60):
+            if args[:3] == ["worktree", "add", "--detach"]:
+                intention = charger_intention_integration(cfg.dossier_commandes / cid, 1)
+                assert intention is not None
+                assert intention["worktree_chemin"] == args[3]
+                ordre_verifie.append(True)
+            return git_original(depot, args, timeout=timeout)
+
+        monkeypatch.setattr(acceptation_module, "_git", _git_verifie_journal)
+        fin = accepter(cid, config=cfg, lanceur_enclume=_retest_ok_capture([]))
+
+        assert fin["etat"] == "acceptee"
+        assert ordre_verifie == [True]
+
+    def test_main_checkout_dans_worktree_sale_n_est_pas_avancee(
+        self, tmp_path: Path
+    ) -> None:
+        env = _preparer_env_acceptation(tmp_path)
+        cfg: Config = env["config"]
+        cid: str = env["commande_id"]
+        local: Path = env["local"]
+        wt_main = tmp_path / "wt_main_sale"
+
+        _git(local, "checkout", "--detach", env["base_sha"])
+        _git(local, "worktree", "add", str(wt_main), "main")
+        (wt_main / "NON_COMMIT.txt").write_text("travail en cours\n", encoding="utf-8")
+
+        fin = accepter(cid, config=cfg, lanceur_enclume=_retest_ok_capture([]))
+
+        assert fin["etat"] == "acceptee"
+        assert _git(env["bare"], "rev-parse", "refs/heads/main") == fin["merge_sha"]
+        assert _git(local, "rev-parse", "refs/heads/main") == env["base_sha"]
+        assert fin["main_local_mis_a_jour"] is False
+        assert "modifi" in str(fin["alerte_main_local"]).lower()
+
     def test_push_en_panne_puis_reessayer_repousse_le_meme_sha(self, tmp_path: Path) -> None:
         env = _preparer_env_acceptation(tmp_path)
         cfg: Config = env["config"]

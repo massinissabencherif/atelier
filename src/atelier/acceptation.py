@@ -76,6 +76,85 @@ def charger_intention_integration(
     return donnees if isinstance(donnees, dict) else None
 
 
+def charger_tuple_autorise_livraison(
+    dossier_commande: Path,
+    numero_passe: int,
+    *,
+    commande_id_attendu: str,
+) -> tuple[str, str]:
+    """Relit exclusivement dans la livraison le couple base/head autorisé."""
+    chemin = Path(dossier_commande) / "passes" / str(numero_passe) / "livraison.json"
+    try:
+        livraison = json.loads(chemin.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ErreurIntegration(
+            f"Livraison illisible pour la passe {numero_passe} : {exc}",
+            code="LIVRAISON_INVALIDE",
+            details={"commande_id": commande_id_attendu, "passe": numero_passe},
+        ) from exc
+    if not isinstance(livraison, dict):
+        raise ErreurIntegration(
+            f"Livraison invalide pour la passe {numero_passe}",
+            code="LIVRAISON_INVALIDE",
+            details={"commande_id": commande_id_attendu, "passe": numero_passe},
+        )
+
+    commande_id = livraison.get("commande_id")
+    base_sha = livraison.get("base_sha")
+    head_sha = livraison.get("head_sha")
+    if (
+        commande_id != commande_id_attendu
+        or not isinstance(base_sha, str)
+        or not base_sha
+        or not isinstance(head_sha, str)
+        or not head_sha
+    ):
+        raise ErreurIntegration(
+            "Le tuple commande_id/base_sha/head_sha de la livraison est invalide",
+            code="LIVRAISON_INVALIDE",
+            details={
+                "commande_id_attendu": commande_id_attendu,
+                "commande_id_livraison": commande_id,
+                "base_sha": base_sha,
+                "head_sha": head_sha,
+            },
+        )
+    return base_sha, head_sha
+
+
+def _verifier_decision_signee_depuis_livraison(
+    *,
+    dossier: Path,
+    numero_passe: int,
+    commande_id: str,
+    depot: DepotDeclare,
+    signature: dict[str, Any],
+    config: Config,
+) -> tuple[str, str]:
+    base_sha, head_sha = charger_tuple_autorise_livraison(
+        dossier,
+        numero_passe,
+        commande_id_attendu=commande_id,
+    )
+    verifier_enregistrement_signature(
+        signature,
+        config=config,
+        commande_id_attendu=commande_id,
+        depot_attendu=depot.nom,
+        head_sha_attendu=head_sha,
+        passe_attendue=numero_passe,
+    )
+    objet = signature.get("objet") if isinstance(signature, dict) else None
+    base_signee = objet.get("base_sha") if isinstance(objet, dict) else None
+    if base_signee != base_sha:
+        raise ErreurSignature(
+            "La signature ne correspond pas au base_sha livré",
+            code="SIGNATURE_INVALIDE",
+            details={"attendu": base_sha, "recu": base_signee},
+        )
+    return base_sha, head_sha
+
+
 def construire_intention_initiale(
     *,
     commande_id: str,
@@ -147,12 +226,12 @@ def _nettoyer_ref_integration(depot_path: Path, commande_id: str) -> None:
 
 
 def _nettoyer_worktree(depot_path: Path, wt_path: Path | None) -> None:
-    if wt_path is None:
-        return
     try:
-        _git(depot_path, ["worktree", "remove", "--force", str(wt_path)], timeout=30)
+        if wt_path is not None:
+            _git(depot_path, ["worktree", "remove", "--force", str(wt_path)], timeout=30)
     finally:
-        shutil.rmtree(wt_path, ignore_errors=True)
+        if wt_path is not None:
+            shutil.rmtree(wt_path, ignore_errors=True)
         _git(depot_path, ["worktree", "prune"], timeout=15)
 
 
@@ -189,6 +268,54 @@ def _ls_remote_main(depot_path: Path, remote: str = "origin") -> tuple[bool, str
         if len(morceaux) >= 2 and morceaux[1] == "refs/heads/main":
             return True, morceaux[0], ""
     return True, None, ""
+
+
+def _recuperer_tete_distante_et_verifier_ancetre(
+    depot_path: Path,
+    *,
+    merge_sha: str,
+    remote: str = "origin",
+) -> tuple[bool, str | None, bool, str]:
+    """Fetch la tête distante puis indique si `merge_sha` en est un ancêtre."""
+    res_fetch = _git(depot_path, ["fetch", remote, "main"], timeout=60)
+    if res_fetch.returncode != 0:
+        return False, None, False, (res_fetch.stderr or res_fetch.stdout).strip()
+    try:
+        remote_sha = resoudre_ref(depot_path, "FETCH_HEAD")
+    except ErreurBranche as exc:
+        return False, None, False, exc.message
+    res_ancetre = _git(
+        depot_path,
+        ["merge-base", "--is-ancestor", merge_sha, remote_sha],
+        timeout=15,
+    )
+    return True, remote_sha, res_ancetre.returncode == 0, ""
+
+
+def _verifier_tete_branche_avant_push(
+    depot_path: Path,
+    *,
+    commande_id: str,
+    head_sha_attendu: str,
+) -> None:
+    try:
+        head_sha_actuel = resoudre_ref(depot_path, ref_branche_commande(commande_id))
+    except ErreurBranche as exc:
+        raise ErreurIntegration(
+            exc.message,
+            code="TETE_DIVERGENTE",
+            details={"commande_id": commande_id, "head_sha_livre": head_sha_attendu},
+        ) from exc
+    if head_sha_actuel != head_sha_attendu:
+        raise ErreurIntegration(
+            f"La tête de atelier/{commande_id} ({head_sha_actuel[:12]}) diffère du head_sha livré ({head_sha_attendu[:12]})",
+            code="TETE_DIVERGENTE",
+            details={
+                "commande_id": commande_id,
+                "head_sha_livre": head_sha_attendu,
+                "head_sha_branche": head_sha_actuel,
+            },
+        )
 
 
 def _classifier_echec_push(
@@ -238,10 +365,29 @@ def _avancer_main_local_si_sur_base(
             f"main local laissé sur {local_main[:12]} (différent de la base {base_txt})",
         )
 
-    res_sym = _git(depot_path, ["symbolic-ref", "-q", "HEAD"], timeout=15)
-    head_sur_main = res_sym.returncode == 0 and res_sym.stdout.strip() == "refs/heads/main"
+    res_wt = _git(depot_path, ["worktree", "list", "--porcelain"], timeout=15)
+    if res_wt.returncode != 0:
+        return False, "main local laissé sur la base : liste des worktrees illisible"
 
-    if not head_sur_main:
+    worktrees_main: list[Path] = []
+    chemin_courant: Path | None = None
+    for ligne in [*res_wt.stdout.splitlines(), ""]:
+        if ligne.startswith("worktree "):
+            chemin_courant = Path(ligne.removeprefix("worktree "))
+        elif ligne == "":
+            chemin_courant = None
+        elif ligne == "branch refs/heads/main" and chemin_courant is not None:
+            worktrees_main.append(chemin_courant)
+
+    for chemin_main in worktrees_main:
+        res_st = _git(chemin_main, ["status", "--porcelain"], timeout=15)
+        if res_st.returncode != 0 or res_st.stdout.strip():
+            return (
+                False,
+                f"main local laissé sur la base : worktree modifié ({chemin_main})",
+            )
+
+    if not worktrees_main:
         res_upd = _git(
             depot_path,
             ["update-ref", "refs/heads/main", merge_sha, base_remote_sha],
@@ -254,14 +400,7 @@ def _avancer_main_local_si_sur_base(
             f"main local non avancé (course sur refs/heads/main) : {res_upd.stderr.strip()}",
         )
 
-    res_st = _git(depot_path, ["status", "--porcelain"], timeout=15)
-    if res_st.returncode != 0 or res_st.stdout.strip():
-        return (
-            False,
-            "main local laissé sur la base : copie de travail locale modifiée",
-        )
-
-    res_ff = _git(depot_path, ["merge", "--ff-only", merge_sha], timeout=30)
+    res_ff = _git(worktrees_main[0], ["merge", "--ff-only", merge_sha], timeout=30)
     if res_ff.returncode == 0:
         return True, None
     return (
@@ -337,12 +476,13 @@ def _finaliser_acceptation(
     dossier = dossier_de_commande(config.dossier_commandes, commande_id)
     merge_sha = str(intention["merge_sha"])
     base_remote_sha = intention.get("base_remote_sha")
+    remote_head_sha = intention.get("remote_head_sha") or merge_sha
     signature_rec = intention["signature"]
 
     main_maj, alerte_main = _avancer_main_local_si_sur_base(
         depot.chemin,
         base_remote_sha=str(base_remote_sha) if base_remote_sha else None,
-        merge_sha=merge_sha,
+        merge_sha=str(remote_head_sha),
     )
     _nettoyer_ref_integration(depot.chemin, commande_id)
 
@@ -478,18 +618,25 @@ def executer_integration(
                 reconcilier_fn=reconcilier_fn,
             )
 
-        head_sha = str(intention.get("head_sha") or cmd.get("head_sha") or "")
-        # Re-vérifier la signature persistée (sécurité lors d'une reprise)
+        # Le tuple autorisé vient toujours de la livraison, jamais du journal d'intention.
         try:
-            verifier_enregistrement_signature(
-                intention.get("signature") or {},
+            base_sha_livree, head_sha = _verifier_decision_signee_depuis_livraison(
+                dossier=dossier,
+                numero_passe=numero_passe,
+                commande_id=commande_id,
+                depot=depot,
+                signature=intention.get("signature") or {},
                 config=config,
-                commande_id_attendu=commande_id,
-                depot_attendu=depot.nom,
-                head_sha_attendu=head_sha,
-                passe_attendue=numero_passe,
             )
-        except ErreurSignature as exc:
+            if (
+                intention.get("base_sha_livree") != base_sha_livree
+                or intention.get("head_sha") != head_sha
+            ):
+                raise ErreurSignature(
+                    "Le journal d'intégration ne correspond pas au tuple signé de la livraison",
+                    code="SIGNATURE_INVALIDE",
+                )
+        except (ErreurSignature, ErreurIntegration) as exc:
             return _passer_echec_integration(
                 config,
                 commande_id,
@@ -500,7 +647,9 @@ def executer_integration(
                 reconcilier_fn=reconcilier_fn,
             )
 
-        # Nettoyer un éventuel worktree résiduel d'un crash précédent
+        # Pruner au redémarrage, même si le dossier du worktree a déjà disparu.
+        _nettoyer_worktree(depot.chemin, None)
+        # Nettoyer un éventuel worktree résiduel d'un crash précédent.
         ancien_wt = intention.get("worktree_chemin")
         if isinstance(ancien_wt, str) and ancien_wt:
             _nettoyer_worktree(depot.chemin, Path(ancien_wt))
@@ -568,17 +717,7 @@ def executer_integration(
             wt_parent = Path(tempfile.mkdtemp(prefix="atelier-integration-"))
             wt_path = wt_parent / "worktree"
             try:
-                res_wt = _git(
-                    depot.chemin,
-                    ["worktree", "add", "--detach", str(wt_path), base_remote_sha],
-                    timeout=60,
-                )
-                if res_wt.returncode != 0:
-                    raise ErreurIntegration(
-                        f"Impossible de créer le worktree temporaire : {(res_wt.stderr or res_wt.stdout).strip()}",
-                        code="WORKTREE_ECHEC",
-                    )
-
+                # Un crash juste après l'ajout reste récupérable au prochain démarrage.
                 intention["worktree_chemin"] = str(wt_path)
                 intention["base_remote_sha"] = base_remote_sha
                 _sauver_intention(
@@ -590,6 +729,16 @@ def executer_integration(
                     etat_attendu=Etat.INTEGRATION,
                     revision_attendue=revision_attendue,
                 )
+                res_wt = _git(
+                    depot.chemin,
+                    ["worktree", "add", "--detach", str(wt_path), base_remote_sha],
+                    timeout=60,
+                )
+                if res_wt.returncode != 0:
+                    raise ErreurIntegration(
+                        f"Impossible de créer le worktree temporaire : {(res_wt.stderr or res_wt.stdout).strip()}",
+                        code="WORKTREE_ECHEC",
+                    )
 
                 _verifier_arret(evenement_arret, commande_id, "merge")
                 res_merge = _git(
@@ -845,6 +994,7 @@ def executer_integration(
             # Push déjà présent sur origin (cas typique d'une reprise après coupure juste après push)
             intention["push_effectue"] = True
             intention["etape"] = "push_fait"
+            intention["remote_head_sha"] = merge_sha
             _sauver_intention(
                 dossier,
                 numero_passe,
@@ -855,26 +1005,75 @@ def executer_integration(
                 revision_attendue=revision_attendue,
             )
         elif remote_sha is not None and remote_sha != base_remote_sha:
-            _nettoyer_ref_integration(depot.chemin, commande_id)
-            motif_av = (
-                f"main distant a avancé pendant l'intégration "
-                f"(base {base_remote_sha[:12]}, distant {remote_sha[:12]})"
+            ok_fetch, remote_fetch_sha, contient_merge, err_fetch = (
+                _recuperer_tete_distante_et_verifier_ancetre(
+                    depot.chemin,
+                    merge_sha=merge_sha,
+                )
             )
-            return _passer_conflit_push(
-                config=config,
-                commande_id=commande_id,
-                dossier=dossier,
-                numero_passe=numero_passe,
-                intention=intention,
-                revision_attendue=revision_attendue,
-                etat_source=Etat.INTEGRATION,
-                motif=motif_av,
-                remote_sha=remote_sha,
-                jeton_bail=jeton_bail,
-                reconcilier_fn=reconcilier_fn,
-            )
+            if not ok_fetch:
+                return _passer_push_en_attente(
+                    config=config,
+                    commande_id=commande_id,
+                    dossier=dossier,
+                    numero_passe=numero_passe,
+                    intention=intention,
+                    revision_attendue=revision_attendue,
+                    motif=f"Impossible de récupérer main distant avant reprise : {err_fetch}",
+                    jeton_bail=jeton_bail,
+                    reconcilier_fn=reconcilier_fn,
+                )
+            if contient_merge:
+                intention["push_effectue"] = True
+                intention["etape"] = "push_fait"
+                intention["remote_head_sha"] = remote_fetch_sha
+                _sauver_intention(
+                    dossier,
+                    numero_passe,
+                    intention,
+                    commande_id=commande_id,
+                    jeton_bail=jeton_bail,
+                    etat_attendu=Etat.INTEGRATION,
+                    revision_attendue=revision_attendue,
+                )
+            else:
+                _nettoyer_ref_integration(depot.chemin, commande_id)
+                motif_av = (
+                    f"main distant a avancé pendant l'intégration "
+                    f"(base {base_remote_sha[:12]}, distant {str(remote_fetch_sha)[:12]})"
+                )
+                return _passer_conflit_push(
+                    config=config,
+                    commande_id=commande_id,
+                    dossier=dossier,
+                    numero_passe=numero_passe,
+                    intention=intention,
+                    revision_attendue=revision_attendue,
+                    etat_source=Etat.INTEGRATION,
+                    motif=motif_av,
+                    remote_sha=remote_fetch_sha,
+                    jeton_bail=jeton_bail,
+                    reconcilier_fn=reconcilier_fn,
+                )
         else:
             _verifier_arret(evenement_arret, commande_id, "push")
+            try:
+                _verifier_tete_branche_avant_push(
+                    depot.chemin,
+                    commande_id=commande_id,
+                    head_sha_attendu=head_sha,
+                )
+            except ErreurIntegration as exc:
+                _nettoyer_ref_integration(depot.chemin, commande_id)
+                return _passer_echec_integration(
+                    config,
+                    commande_id,
+                    revision_attendue,
+                    motif=exc.message,
+                    code=exc.code,
+                    jeton_bail=jeton_bail,
+                    reconcilier_fn=reconcilier_fn,
+                )
             res_push = _git(
                 depot.chemin,
                 ["push", "origin", f"{merge_sha}:refs/heads/main"],
@@ -883,6 +1082,7 @@ def executer_integration(
             if res_push.returncode == 0:
                 intention["push_effectue"] = True
                 intention["etape"] = "push_fait"
+                intention["remote_head_sha"] = merge_sha
                 _sauver_intention(
                     dossier,
                     numero_passe,
@@ -933,6 +1133,7 @@ def executer_integration(
                 # issue == "acceptee" : le remote a bien reçu merge_sha
                 intention["push_effectue"] = True
                 intention["etape"] = "push_fait"
+                intention["remote_head_sha"] = merge_sha
                 _sauver_intention(
                     dossier,
                     numero_passe,
@@ -968,6 +1169,8 @@ def _passer_echec_integration(
     code: str,
     details_extra: dict[str, Any] | None = None,
     jeton_bail: str | None = None,
+    etat_source: Etat = Etat.INTEGRATION,
+    cle_idempotence: str | None = None,
     reconcilier_fn: Callable[[Config, str], int] | None = None,
 ) -> dict[str, Any]:
     details_j: dict[str, Any] = {"code": code, "motif": motif, "etape": Etat.INTEGRATION.value}
@@ -979,6 +1182,7 @@ def _passer_echec_integration(
         Etat.ECHEC,
         revision_attendue=revision_attendue,
         action="integration_echec",
+        cle_idempotence=cle_idempotence,
         mises_a_jour={
             "etape_echec": Etat.INTEGRATION.value,
             "motif_echec": motif,
@@ -987,7 +1191,7 @@ def _passer_echec_integration(
         details_journal=details_j,
         details_archives={"code": code, "motif": motif},
         jeton_bail=jeton_bail,
-        etat_attendu=Etat.INTEGRATION,
+        etat_attendu=etat_source,
     )
     if reconcilier_fn is not None:
         reconcilier_fn(config, commande_id)
@@ -1157,7 +1361,35 @@ def reessayer_push(
 
         merge_sha = str(intention["merge_sha"])
         base_remote_sha = intention.get("base_remote_sha")
-        head_sha = str(intention.get("head_sha") or cmd.get("head_sha") or "")
+        try:
+            base_sha_livree, head_sha = _verifier_decision_signee_depuis_livraison(
+                dossier=dossier,
+                numero_passe=numero_passe,
+                commande_id=commande_id,
+                depot=depot,
+                signature=intention.get("signature") or {},
+                config=config,
+            )
+            if (
+                intention.get("base_sha_livree") != base_sha_livree
+                or intention.get("head_sha") != head_sha
+            ):
+                raise ErreurSignature(
+                    "Le journal d'intégration ne correspond pas au tuple signé de la livraison",
+                    code="SIGNATURE_INVALIDE",
+                )
+        except (ErreurSignature, ErreurIntegration) as exc:
+            _nettoyer_ref_integration(depot.chemin, commande_id)
+            return _passer_echec_integration(
+                config,
+                commande_id,
+                rev,
+                motif=exc.message,
+                code=exc.code,
+                etat_source=Etat.PUSH_EN_ATTENTE,
+                cle_idempotence=cle,
+                reconcilier_fn=reconcilier_fn,
+            )
 
         if not _commit_fusion_present_et_valide(
             depot.chemin,
@@ -1170,15 +1402,6 @@ def reessayer_push(
                 code="MERGE_SHA_INTROUVABLE",
                 details={"commande_id": commande_id, "merge_sha": merge_sha},
             )
-
-        verifier_enregistrement_signature(
-            intention.get("signature") or {},
-            config=config,
-            commande_id_attendu=commande_id,
-            depot_attendu=depot.nom,
-            head_sha_attendu=head_sha,
-            passe_attendue=numero_passe,
-        )
 
         # Vérifier le remote avant de repousser
         ok_remote, remote_sha, err_remote = _ls_remote_main(depot.chemin, remote="origin")
@@ -1199,6 +1422,7 @@ def reessayer_push(
             )
 
         if remote_sha == merge_sha:
+            intention["remote_head_sha"] = merge_sha
             return _finaliser_acceptation(
                 config=config,
                 commande_id=commande_id,
@@ -1214,10 +1438,47 @@ def reessayer_push(
             )
 
         if remote_sha is not None and base_remote_sha is not None and remote_sha != base_remote_sha:
+            ok_fetch, remote_fetch_sha, contient_merge, err_fetch = (
+                _recuperer_tete_distante_et_verifier_ancetre(
+                    depot.chemin,
+                    merge_sha=merge_sha,
+                )
+            )
+            if not ok_fetch:
+                raise ErreurIntegration(
+                    f"Impossible de récupérer main distant avant reprise : {err_fetch}",
+                    code="PUSH_ECHEC_RESEAU",
+                    details={"commande_id": commande_id, "merge_sha": merge_sha},
+                )
+            if contient_merge:
+                intention["remote_head_sha"] = remote_fetch_sha
+                intention["push_effectue"] = True
+                intention["etape"] = "push_fait"
+                _sauver_intention(
+                    dossier,
+                    numero_passe,
+                    intention,
+                    commande_id=commande_id,
+                    etat_attendu=Etat.PUSH_EN_ATTENTE,
+                    revision_attendue=rev,
+                )
+                return _finaliser_acceptation(
+                    config=config,
+                    commande_id=commande_id,
+                    cmd=cmd,
+                    depot=depot,
+                    numero_passe=numero_passe,
+                    intention=intention,
+                    revision_attendue=rev,
+                    etat_source=Etat.PUSH_EN_ATTENTE,
+                    action="reessayer",
+                    cle_idempotence=cle,
+                    reconcilier_fn=reconcilier_fn,
+                )
             _nettoyer_ref_integration(depot.chemin, commande_id)
             motif_av = (
                 f"main distant a avancé avant la reprise du push "
-                f"(base {str(base_remote_sha)[:12]}, distant {remote_sha[:12]})"
+                f"(base {str(base_remote_sha)[:12]}, distant {str(remote_fetch_sha)[:12]})"
             )
             return _passer_conflit_push(
                 config=config,
@@ -1228,17 +1489,36 @@ def reessayer_push(
                 revision_attendue=rev,
                 etat_source=Etat.PUSH_EN_ATTENTE,
                 motif=motif_av,
-                remote_sha=remote_sha,
+                remote_sha=remote_fetch_sha,
                 cle_idempotence=cle,
                 reconcilier_fn=reconcilier_fn,
             )
 
+        try:
+            _verifier_tete_branche_avant_push(
+                depot.chemin,
+                commande_id=commande_id,
+                head_sha_attendu=head_sha,
+            )
+        except ErreurIntegration as exc:
+            _nettoyer_ref_integration(depot.chemin, commande_id)
+            return _passer_echec_integration(
+                config,
+                commande_id,
+                rev,
+                motif=exc.message,
+                code=exc.code,
+                etat_source=Etat.PUSH_EN_ATTENTE,
+                cle_idempotence=cle,
+                reconcilier_fn=reconcilier_fn,
+            )
         res_push = _git(
             depot.chemin,
             ["push", "origin", f"{merge_sha}:refs/heads/main"],
             timeout=60,
         )
         if res_push.returncode == 0:
+            intention["remote_head_sha"] = merge_sha
             return _finaliser_acceptation(
                 config=config,
                 commande_id=commande_id,
@@ -1262,6 +1542,7 @@ def reessayer_push(
             remote="origin",
         )
         if issue == "acceptee":
+            intention["remote_head_sha"] = merge_sha
             return _finaliser_acceptation(
                 config=config,
                 commande_id=commande_id,

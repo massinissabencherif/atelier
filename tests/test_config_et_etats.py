@@ -258,7 +258,9 @@ class TestEtats:
             Etat.INTEGRATION: frozenset(
                 {Etat.ACCEPTEE, Etat.CONFLIT, Etat.PUSH_EN_ATTENTE, Etat.INTERROMPUE, Etat.ECHEC}
             ),
-            Etat.PUSH_EN_ATTENTE: frozenset({Etat.ACCEPTEE, Etat.CONFLIT, Etat.ABANDONNEE}),
+            Etat.PUSH_EN_ATTENTE: frozenset(
+                {Etat.ACCEPTEE, Etat.CONFLIT, Etat.ECHEC, Etat.ABANDONNEE}
+            ),
             Etat.CONFLIT: frozenset({Etat.EN_ATTENTE, Etat.ABANDONNEE}),
             Etat.INTERROMPUE: frozenset(
                 {

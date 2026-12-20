@@ -13,11 +13,13 @@ import threading
 import time
 import unicodedata
 from collections.abc import Callable
+from contextlib import nullcontext
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
 from atelier.acceptation import (
+    charger_tuple_autorise_livraison,
     chemin_intention_integration,
     chemin_signature_acceptation,
     construire_intention_initiale,
@@ -25,7 +27,7 @@ from atelier.acceptation import (
     reessayer_push,
 )
 from atelier.architecte import rediger_livraison, rediger_plan, rediger_spec
-from atelier.branches import ref_branche_commande, resoudre_ref, tete_main
+from atelier.branches import ref_branche_commande, resoudre_ref
 from atelier.config import Config, DepotDeclare, charger_config
 from atelier.erreurs import (
     BailPerdu,
@@ -1059,30 +1061,39 @@ def abandonner(
     """Abandonne une commande (ou demande l'annulation si une étape active tourne)."""
     cfg = config or charger_config()
     _verifier_baux_et_recuperer(cfg)
-    cmd = lire_commande(cfg.dossier_commandes, commande_id)
-    rev, cle = _resoudre_revision_et_cle(cmd, "abandonner", revision, cle_idempotence)
-
-    etat_avant = cmd["etat"]
-    try:
-        etat_courant = Etat(etat_avant)
-    except ValueError:
-        etat_courant = None
-
-    cible = Etat.ANNULATION_DEMANDEE if etat_courant in ETATS_ACTIFS else Etat.ABANDONNEE
-    mises_a_jour: dict[str, Any] = {}
-    if motif is not None and motif.strip():
-        mises_a_jour["motif_abandon"] = motif.strip()
-
-    cmd_maj, deja = transitionner(
-        cfg.dossier_commandes,
-        commande_id,
-        cible,
-        revision_attendue=rev,
-        action="abandonner",
-        cle_idempotence=cle,
-        mises_a_jour=mises_a_jour or None,
-        details_journal={"motif": motif.strip()} if motif and motif.strip() else None,
+    cmd_avant_verrou = lire_commande(cfg.dossier_commandes, commande_id)
+    contexte_reservation = (
+        verrou_depot(cfg.dossier_commandes, str(cmd_avant_verrou["depot"]))
+        if cmd_avant_verrou["etat"] == Etat.PUSH_EN_ATTENTE.value
+        else nullcontext()
     )
+    # Un réessai de push tient ce même verrou jusqu'à sa finalisation. L'abandon
+    # attend donc la fin de la tentative puis revalide atomiquement l'état.
+    with contexte_reservation:
+        cmd = lire_commande(cfg.dossier_commandes, commande_id)
+        rev, cle = _resoudre_revision_et_cle(cmd, "abandonner", revision, cle_idempotence)
+
+        etat_avant = cmd["etat"]
+        try:
+            etat_courant = Etat(etat_avant)
+        except ValueError:
+            etat_courant = None
+
+        cible = Etat.ANNULATION_DEMANDEE if etat_courant in ETATS_ACTIFS else Etat.ABANDONNEE
+        mises_a_jour: dict[str, Any] = {}
+        if motif is not None and motif.strip():
+            mises_a_jour["motif_abandon"] = motif.strip()
+
+        cmd_maj, deja = transitionner(
+            cfg.dossier_commandes,
+            commande_id,
+            cible,
+            revision_attendue=rev,
+            action="abandonner",
+            cle_idempotence=cle,
+            mises_a_jour=mises_a_jour or None,
+            details_journal={"motif": motif.strip()} if motif and motif.strip() else None,
+        )
     reconcilier_commande(cfg, commande_id)
     if not deja and cible == Etat.ANNULATION_DEMANDEE:
         dossier = dossier_de_commande(cfg.dossier_commandes, commande_id)
@@ -1522,30 +1533,17 @@ def accepter(
 
         dossier = dossier_de_commande(cfg.dossier_commandes, commande_id)
         numero_passe = numero_passe_courante(cmd)
-        chemin_liv = dossier / "passes" / str(numero_passe) / "livraison.json"
-        livraison: dict[str, Any] = {}
-        if chemin_liv.is_file():
-            try:
-                brut_liv = json.loads(chemin_liv.read_text(encoding="utf-8"))
-                if isinstance(brut_liv, dict):
-                    livraison = brut_liv
-            except (OSError, json.JSONDecodeError):
-                livraison = {}
-
+        base_sha, head_sha_livre = charger_tuple_autorise_livraison(
+            dossier,
+            numero_passe,
+            commande_id_attendu=commande_id,
+        )
         head_cmd = cmd.get("head_sha")
-        head_liv = livraison.get("head_sha")
-        if head_cmd and head_liv and head_cmd != head_liv:
+        if head_cmd and head_cmd != head_sha_livre:
             raise ErreurIntegration(
                 f"Incohérence de head_sha livré pour {commande_id}",
                 code="TETE_DIVERGENTE",
-                details={"head_commande": head_cmd, "head_livraison": head_liv},
-            )
-        head_sha_livre = head_liv or head_cmd
-        if not isinstance(head_sha_livre, str) or not head_sha_livre:
-            raise ErreurIntegration(
-                f"Aucun head_sha livré pour {commande_id}",
-                code="TETE_DIVERGENTE",
-                details={"commande_id": commande_id},
+                details={"head_commande": head_cmd, "head_livraison": head_sha_livre},
             )
 
         # Contrôle obligatoire AVANT signature : la tête de atelier/<id> doit égaler head_sha livré
@@ -1560,8 +1558,6 @@ def accepter(
                     "head_sha_branche": sha_branche,
                 },
             )
-
-        base_sha = livraison.get("base_sha") or cmd.get("base_sha") or tete_main(depot.chemin)
 
         # Signature Touch ID sur la décision avant tout changement d'état
         signature_rec = signer_decision(
