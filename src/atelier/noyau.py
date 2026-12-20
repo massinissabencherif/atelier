@@ -836,11 +836,13 @@ def executer_etape(
                 "tests_statut": verif["tests"]["statut"],
                 "verdict_architecte": livraison_arch["verdict_architecte"],
                 "banc_statut": verif["banc"]["statut"],
+                **({"voisins": dict(verif["tests"]["voisins"])} if verif["tests"].get("voisins") else {}),
             },
             details_archives={
                 "passe": num_passe,
                 "tests_statut": verif["tests"]["statut"],
                 "verdict_architecte": livraison_arch["verdict_architecte"],
+                **({"voisins": dict(verif["tests"]["voisins"])} if verif["tests"].get("voisins") else {}),
             },
             jeton_bail=jeton_bail,
             etat_attendu=Etat.VERIFICATION,

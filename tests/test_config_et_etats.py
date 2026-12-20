@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 
 import pytest
 
-from atelier.config import DepotDeclare, charger_config, charger_depots
+from atelier.config import DepotDeclare, VoisinDepot, charger_config, charger_depots
 from atelier.erreurs import ConfigurationInvalide, TransitionInterdite
 from atelier.etats import (
     ETATS_ACTIFS,
@@ -22,6 +23,19 @@ from atelier.etats import (
 
 def _ecrire_depots(chemin: Path, contenu: str) -> Path:
     chemin.write_text(contenu, encoding="utf-8")
+    return chemin
+
+
+def _init_git_repo(chemin: Path) -> Path:
+    chemin.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "-C", str(chemin), "init", "-b", "main"], stdin=subprocess.DEVNULL, capture_output=True, check=True)
+    subprocess.run(["git", "-C", str(chemin), "config", "user.email", "test@atelier.local"], stdin=subprocess.DEVNULL, capture_output=True, check=True)
+    subprocess.run(["git", "-C", str(chemin), "config", "user.name", "Test"], stdin=subprocess.DEVNULL, capture_output=True, check=True)
+    subprocess.run(["git", "-C", str(chemin), "config", "commit.gpgsign", "false"], stdin=subprocess.DEVNULL, capture_output=True, check=True)
+    subprocess.run(["git", "-C", str(chemin), "config", "tag.gpgsign", "false"], stdin=subprocess.DEVNULL, capture_output=True, check=True)
+    (chemin / "README.md").write_text("init\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(chemin), "add", "."], stdin=subprocess.DEVNULL, capture_output=True, check=True)
+    subprocess.run(["git", "-C", str(chemin), "commit", "-m", "init"], stdin=subprocess.DEVNULL, capture_output=True, check=True)
     return chemin
 
 
@@ -221,6 +235,312 @@ delai_signature_s = 45
         cfg_delai_ko.write_text("delai_signature_s = 0\n", encoding="utf-8")
         with pytest.raises(ConfigurationInvalide):
             charger_config(cfg_delai_ko)
+
+    def test_depot_voisins_forme_courte_et_tilde(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("HOME", str(tmp_path))
+        banc = _init_git_repo(tmp_path / "Desktop" / "banc")
+        calc = _init_git_repo(tmp_path / "Desktop" / "calculateur")
+        encl = _init_git_repo(tmp_path / "Desktop" / "enclume")
+
+        depots_toml = _ecrire_depots(
+            tmp_path / "depots.toml",
+            f"""
+[depots.banc]
+chemin = "{banc}"
+visibilite = "public"
+image = "python"
+reseau = "paquets"
+
+[depots.banc.tests]
+unit = "pytest -q"
+
+[depots.banc.voisins]
+calculateur = "~/Desktop/calculateur"
+enclume = "{encl}"
+""",
+        )
+        depots = charger_depots(depots_toml)
+        depot = depots["banc"]
+        assert set(depot.voisins.keys()) == {"calculateur", "enclume"}
+        assert depot.voisins["calculateur"] == VoisinDepot(
+            nom="calculateur",
+            chemin=calc.resolve(),
+            visibilite="public",
+        )
+        assert depot.voisins["enclume"] == VoisinDepot(
+            nom="enclume",
+            chemin=encl.resolve(),
+            visibilite="public",
+        )
+
+    def test_depot_voisins_forme_longue_et_visibilites(self, tmp_path: Path) -> None:
+        banc = _init_git_repo(tmp_path / "banc")
+        calc = _init_git_repo(tmp_path / "calculateur")
+        interne = _init_git_repo(tmp_path / "interne")
+
+        # Forme longue publique avec reseau = "paquets" acceptée
+        depots_pub = _ecrire_depots(
+            tmp_path / "depots_pub.toml",
+            f"""
+[depots.banc]
+chemin = "{banc}"
+visibilite = "public"
+image = "python"
+reseau = "paquets"
+
+[depots.banc.tests]
+unit = "pytest -q"
+
+[depots.banc.voisins]
+calculateur = {{ chemin = "{calc}", visibilite = "public" }}
+""",
+        )
+        d_pub = charger_depots(depots_pub)["banc"]
+        assert d_pub.voisins["calculateur"] == VoisinDepot(
+            nom="calculateur",
+            chemin=calc.resolve(),
+            visibilite="public",
+        )
+
+        # Forme longue privée (avec ou sans accent) acceptée si reseau = "aucun"
+        depots_prive = _ecrire_depots(
+            tmp_path / "depots_prive.toml",
+            f"""
+[depots.banc]
+chemin = "{banc}"
+visibilite = "public"
+image = "python"
+reseau = "aucun"
+
+[depots.banc.tests]
+unit = "pytest -q"
+
+[depots.banc.voisins]
+calculateur = {{ chemin = "{calc}" }}
+interne = {{ chemin = "{interne}", visibilite = "privé" }}
+""",
+        )
+        d_priv = charger_depots(depots_prive)["banc"]
+        assert d_priv.voisins["calculateur"].visibilite == "public"
+        assert d_priv.voisins["interne"].visibilite == "prive"
+
+    def test_depot_voisin_prive_avec_reseau_paquets_refuse(self, tmp_path: Path) -> None:
+        banc = _init_git_repo(tmp_path / "banc")
+        secret = _init_git_repo(tmp_path / "secret")
+
+        depots_toml = _ecrire_depots(
+            tmp_path / "depots.toml",
+            f"""
+[depots.banc]
+chemin = "{banc}"
+visibilite = "public"
+image = "python"
+reseau = "paquets"
+
+[depots.banc.tests]
+unit = "pytest -q"
+
+[depots.banc.voisins]
+secret = {{ chemin = "{secret}", visibilite = "prive" }}
+""",
+        )
+        with pytest.raises(ConfigurationInvalide) as exc:
+            charger_depots(depots_toml)
+        assert exc.value.code == "CONFIGURATION_INVALIDE"
+        assert "secret" in exc.value.message
+        assert "paquets" in exc.value.message
+
+    def test_depot_voisin_nom_identique_au_depot_refuse(self, tmp_path: Path) -> None:
+        banc = _init_git_repo(tmp_path / "banc")
+        autre = _init_git_repo(tmp_path / "autre")
+
+        depots_toml = _ecrire_depots(
+            tmp_path / "depots.toml",
+            f"""
+[depots.banc]
+chemin = "{banc}"
+visibilite = "public"
+image = "python"
+reseau = "aucun"
+
+[depots.banc.tests]
+unit = "pytest -q"
+
+[depots.banc.voisins]
+banc = "{autre}"
+""",
+        )
+        with pytest.raises(ConfigurationInvalide) as exc:
+            charger_depots(depots_toml)
+        assert "banc" in exc.value.message
+
+    @pytest.mark.parametrize("nom_invalide", ["Calculateur", "../autre", ".cache", "-tiret", "a/b"])
+    def test_depot_voisin_identifiant_invalide_refuse(
+        self, tmp_path: Path, nom_invalide: str
+    ) -> None:
+        banc = _init_git_repo(tmp_path / "banc")
+        calc = _init_git_repo(tmp_path / "calc")
+
+        depots_toml = _ecrire_depots(
+            tmp_path / "depots.toml",
+            f"""
+[depots.banc]
+chemin = "{banc}"
+visibilite = "public"
+image = "python"
+reseau = "aucun"
+
+[depots.banc.tests]
+unit = "pytest -q"
+
+[depots.banc.voisins]
+"{nom_invalide}" = "{calc}"
+""",
+        )
+        with pytest.raises(ConfigurationInvalide):
+            charger_depots(depots_toml)
+
+    def test_depot_voisins_doublons_refuses(self, tmp_path: Path) -> None:
+        banc = _init_git_repo(tmp_path / "banc")
+        calc = _init_git_repo(tmp_path / "calculateur")
+        lien_calc = tmp_path / "lien_calc"
+        lien_calc.symlink_to(calc)
+
+        # 1. Deux clés pointant vers le même dépôt git (y compris via lien symbolique)
+        depots_meme_chemin = _ecrire_depots(
+            tmp_path / "depots_doublon_chemin.toml",
+            f"""
+[depots.banc]
+chemin = "{banc}"
+visibilite = "public"
+image = "python"
+reseau = "aucun"
+
+[depots.banc.tests]
+unit = "pytest -q"
+
+[depots.banc.voisins]
+calc1 = "{calc}"
+calc2 = "{lien_calc}"
+""",
+        )
+        with pytest.raises(ConfigurationInvalide) as exc1:
+            charger_depots(depots_meme_chemin)
+        assert "doublon" in exc1.value.message.lower()
+
+        # 2. Un voisin pointant vers le chemin du dépôt lui-même
+        depots_auto = _ecrire_depots(
+            tmp_path / "depots_auto.toml",
+            f"""
+[depots.banc]
+chemin = "{banc}"
+visibilite = "public"
+image = "python"
+reseau = "aucun"
+
+[depots.banc.tests]
+unit = "pytest -q"
+
+[depots.banc.voisins]
+copie = "{banc}"
+""",
+        )
+        with pytest.raises(ConfigurationInvalide):
+            charger_depots(depots_auto)
+
+        # 3. Clé dupliquée dans le TOML
+        depots_cle_dup = _ecrire_depots(
+            tmp_path / "depots_cle_dup.toml",
+            f"""
+[depots.banc]
+chemin = "{banc}"
+visibilite = "public"
+image = "python"
+reseau = "aucun"
+
+[depots.banc.tests]
+unit = "pytest -q"
+
+[depots.banc.voisins]
+calculateur = "{calc}"
+calculateur = "{calc}"
+""",
+        )
+        with pytest.raises(ConfigurationInvalide):
+            charger_depots(depots_cle_dup)
+
+    def test_depot_voisin_chemin_non_git_ou_inexistant_refuse(self, tmp_path: Path) -> None:
+        banc = _init_git_repo(tmp_path / "banc")
+        dossier_non_git = tmp_path / "pas_git"
+        dossier_non_git.mkdir()
+        sous_dossier = banc / "subdir"
+        sous_dossier.mkdir()
+
+        for etiquette, cible in (
+            ("inexistant", tmp_path / "absent"),
+            ("non_git", dossier_non_git),
+            ("sous_dossier", sous_dossier),
+        ):
+            depots_toml = _ecrire_depots(
+                tmp_path / f"depots_{etiquette}.toml",
+                f"""
+[depots.banc]
+chemin = "{banc}"
+visibilite = "public"
+image = "python"
+reseau = "aucun"
+
+[depots.banc.tests]
+unit = "pytest -q"
+
+[depots.banc.voisins]
+voisin = "{cible}"
+""",
+            )
+            with pytest.raises(ConfigurationInvalide):
+                charger_depots(depots_toml)
+
+    def test_depot_voisin_cle_inconnue_ou_type_invalide_refuse(self, tmp_path: Path) -> None:
+        banc = _init_git_repo(tmp_path / "banc")
+        calc = _init_git_repo(tmp_path / "calc")
+
+        depots_cle_inc = _ecrire_depots(
+            tmp_path / "depots_cle_inc.toml",
+            f"""
+[depots.banc]
+chemin = "{banc}"
+visibilite = "public"
+image = "python"
+reseau = "aucun"
+
+[depots.banc.tests]
+unit = "pytest -q"
+
+[depots.banc.voisins]
+calc = {{ chemin = "{calc}", visibilite = "public", inconnu = 1 }}
+""",
+        )
+        with pytest.raises(ConfigurationInvalide):
+            charger_depots(depots_cle_inc)
+
+        depots_type_ko = _ecrire_depots(
+            tmp_path / "depots_type_ko.toml",
+            f"""
+[depots.banc]
+chemin = "{banc}"
+visibilite = "public"
+image = "python"
+reseau = "aucun"
+voisins = ["{calc}"]
+
+[depots.banc.tests]
+unit = "pytest -q"
+""",
+        )
+        with pytest.raises(ConfigurationInvalide):
+            charger_depots(depots_type_ko)
 
 
 class TestEtats:

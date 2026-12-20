@@ -513,6 +513,13 @@ def _finaliser_acceptation(
         etat_cible_imminent=Etat.ACCEPTEE.value,
     )
 
+    retest_voisins = (
+        (intention.get("retest") or {}).get("voisins")
+        if isinstance(intention.get("retest"), dict)
+        else None
+    )
+    extra_voisins = {"voisins": dict(retest_voisins)} if retest_voisins else {}
+
     cmd_acc, _deja = transitionner(
         config.dossier_commandes,
         commande_id,
@@ -540,6 +547,7 @@ def _finaliser_acceptation(
             "alerte_main_local": alerte_main,
             "signature_principal": signature_rec.get("principal"),
             "signature_ts_utc": (signature_rec.get("objet") or {}).get("ts_utc"),
+            **extra_voisins,
         },
         details_archives={
             "passe": numero_passe,
@@ -549,6 +557,7 @@ def _finaliser_acceptation(
             "main_local_mis_a_jour": main_maj,
             "alerte_main_local": alerte_main,
             "signature": signature_rec,
+            **extra_voisins,
         },
         jeton_bail=jeton_bail,
         etat_attendu=etat_source,
@@ -956,6 +965,7 @@ def executer_integration(
                         "code_retour": res_retest.get("code"),
                         "sortie": sortie,
                         "erreur": err_infra,
+                        **({"voisins": dict(res_retest["voisins"])} if res_retest.get("voisins") else {}),
                     },
                     jeton_bail=jeton_bail,
                     reconcilier_fn=reconcilier_fn,

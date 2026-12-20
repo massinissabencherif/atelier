@@ -16,7 +16,7 @@ from typing import Any
 
 from atelier.branches import nom_branche_commande, ref_branche_commande, resoudre_ref
 from atelier.config import Config, DepotDeclare
-from atelier.erreurs import BailPerdu, ErreurBranche, ErreurVerification
+from atelier.erreurs import BailPerdu, ConfigurationInvalide, ErreurBranche, ErreurVerification
 
 SCHEMA_VERIFICATION_VERSION = 1
 TAILLE_SORTIE_MAX = 8000
@@ -117,6 +117,36 @@ def executer_enclume(
                 },
             )
 
+    voisins_shas: dict[str, str] = {}
+    if depot.voisins:
+        for nom_voisin, voisin in sorted(depot.voisins.items()):
+            if nom_voisin == depot.nom:
+                raise ConfigurationInvalide(
+                    f"dépôt {depot.nom!r} : un voisin ne peut pas porter le nom du dépôt lui-même ({nom_voisin!r})",
+                    details={"depot": depot.nom, "voisin": nom_voisin},
+                )
+            if depot.reseau == "paquets" and voisin.visibilite != "public":
+                raise ConfigurationInvalide(
+                    f"dépôt {depot.nom!r} : le voisin privé {nom_voisin!r} est interdit avec le réseau 'paquets'",
+                    details={
+                        "depot": depot.nom,
+                        "voisin": nom_voisin,
+                        "visibilite": voisin.visibilite,
+                        "reseau": depot.reseau,
+                    },
+                )
+            try:
+                voisins_shas[nom_voisin] = resoudre_ref(voisin.chemin, "HEAD")
+            except ErreurBranche as exc:
+                raise ErreurVerification(
+                    f"Impossible de résoudre HEAD du voisin {nom_voisin!r} ({voisin.chemin}) : {exc.message}",
+                    code="VOISIN_HEAD_INTROUVABLE",
+                    details={"depot": depot.nom, "voisin": nom_voisin, "chemin": str(voisin.chemin)},
+                ) from exc
+        commande_enclume = f"cd {depot.nom} && {commande_test}"
+    else:
+        commande_enclume = commande_test
+
     client_enclume = _importer_client_enclume()
     cls_source = client_enclume[0] if client_enclume is not None else SourceEnclume
     lanceur = lanceur_enclume if lanceur_enclume is not None else (
@@ -126,7 +156,7 @@ def executer_enclume(
     if lanceur is None:
         return {
             "nom": nom_test,
-            "commande": commande_test,
+            "commande": commande_enclume,
             "image": depot.image,
             "reseau": depot.reseau,
             "limites": {
@@ -134,6 +164,7 @@ def executer_enclume(
                 "memoire_mo": depot.limites.memoire_mo,
                 "cpus": depot.limites.cpus,
             },
+            "voisins": dict(voisins_shas),
             "statut": "infrastructure_en_echec",
             "reussi": False,
             "code": None,
@@ -145,14 +176,26 @@ def executer_enclume(
             "erreur": "Bibliothèque enclume introuvable (module 'enclume.client' non installé)",
         }
 
-    source = cls_source(depot=depot.chemin, ref=ref_source)
+    if depot.voisins:
+        sources = [cls_source(depot=depot.chemin, ref=ref_source, cible=depot.nom)]
+        for nom_voisin, sha_voisin in voisins_shas.items():
+            sources.append(
+                cls_source(
+                    depot=depot.voisins[nom_voisin].chemin,
+                    ref=sha_voisin,
+                    cible=nom_voisin,
+                )
+            )
+    else:
+        sources = [cls_source(depot=depot.chemin, ref=ref_source)]
+
     titre_base = f"atelier:{commande_id}:{nom_test}"
     titre_mission = (f"{titre_base}:{titre_suffixe}" if titre_suffixe else titre_base)[:120]
     debut = time.monotonic()
     try:
         res = lanceur(
-            sources=[source],
-            commande=commande_test,
+            sources=sources,
+            commande=commande_enclume,
             image=depot.image,
             reseau=depot.reseau,
             duree_s=depot.limites.duree_s,
@@ -166,7 +209,7 @@ def executer_enclume(
         duree_s = round(time.monotonic() - debut, 3)
         return {
             "nom": nom_test,
-            "commande": commande_test,
+            "commande": commande_enclume,
             "image": depot.image,
             "reseau": depot.reseau,
             "limites": {
@@ -174,6 +217,7 @@ def executer_enclume(
                 "memoire_mo": depot.limites.memoire_mo,
                 "cpus": depot.limites.cpus,
             },
+            "voisins": dict(voisins_shas),
             "statut": "infrastructure_en_echec",
             "reussi": False,
             "code": None,
@@ -214,7 +258,7 @@ def executer_enclume(
 
     return {
         "nom": nom_test,
-        "commande": commande_test,
+        "commande": commande_enclume,
         "image": depot.image,
         "reseau": depot.reseau,
         "limites": {
@@ -222,6 +266,7 @@ def executer_enclume(
             "memoire_mo": depot.limites.memoire_mo,
             "cpus": depot.limites.cpus,
         },
+        "voisins": dict(voisins_shas),
         "statut": statut,
         "reussi": reussi,
         "code": code,
@@ -489,6 +534,7 @@ def verifier_passe(
         "branche": branche,
         "base_sha": base_sha,
         "head_sha": head_sha,
+        "voisins": dict(tests.get("voisins", {})),
         "tests": tests,
         "banc": banc,
         "duree_totale_s": duree_totale,

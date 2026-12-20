@@ -60,6 +60,10 @@ def construire_carte_livraison(
     num_passe = int(etat_passe["passe"])
     nombre_passes = max(num_passe, int(commande.get("passes_count", 0)))
 
+    tests_carte = dict(tests)
+    if isinstance(tests_carte.get("voisins"), dict):
+        tests_carte["voisins"] = dict(tests_carte["voisins"])
+
     return {
         "schema_version": SCHEMA_CARTE_LIVRAISON_VERSION,
         "commande_id": str(commande["id"]),
@@ -75,7 +79,7 @@ def construire_carte_livraison(
         "taches": list(etat_passe.get("taches", [])),
         "relecture": dict(relecture) if relecture else None,
         "correction": dict(etat_passe["correction"]) if etat_passe.get("correction") else None,
-        "tests": dict(tests),
+        "tests": tests_carte,
         "banc": dict(banc),
         "durees_par_etape_s": durees,
         "jetons_par_agent": dict(etat_passe.get("jetons_par_agent", {})),
@@ -163,8 +167,14 @@ def rendre_livraison_markdown(carte: dict[str, Any]) -> str:
         f"- Commande nommée : `{tests['nom']}` (`{tests['commande']}`)",
         f"- Image : `{tests['image']}` · Réseau : `{tests['reseau']}`",
         f"- Statut : `{tests['statut']}` · Code : `{tests['code']}` · Durée : {tests['duree_s']} s",
-        "",
     ]
+    voisins = tests.get("voisins") or {}
+    if voisins:
+        details_voisins = ", ".join(
+            f"`{nom}` @ `{sha}`" for nom, sha in sorted(voisins.items())
+        )
+        lignes.append(f"- Dépôts voisins : {details_voisins}")
+    lignes.append("")
     if tests.get("sortie"):
         lignes += ["```", tests["sortie"].rstrip(), "```", ""]
 
