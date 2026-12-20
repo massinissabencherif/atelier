@@ -12,8 +12,14 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from atelier.erreurs import BailPerdu, CommandeIntrouvable, RevisionPerimee, TransitionInterdite
-from atelier.etats import Etat
+from atelier.erreurs import (
+    BailPerdu,
+    CommandeIntrouvable,
+    DemandeInvalide,
+    RevisionPerimee,
+    TransitionInterdite,
+)
+from atelier.etats import Etat, Nature
 from atelier.stockage import (
     BAIL_STATUT_ACTIF,
     BAIL_STATUT_DEMARRAGE,
@@ -188,6 +194,113 @@ class TestCommandeCasEtIdempotence:
             transitionner(tmp_path, "cmd-004", Etat.ACCEPTEE, revision_attendue=1, action="forcer")
         assert lire_commande(tmp_path, "cmd-004")["revision"] == 1
         assert lire_commande(tmp_path, "cmd-004")["etat"] == "spec_en_cours"
+
+    def test_commande_sans_nature_lue_comme_modification(self, tmp_path: Path) -> None:
+        """Une commande existante sur disque sans champ `nature` est lue comme `modification`."""
+        dossier = tmp_path / "cmd-leg"
+        dossier.mkdir()
+        ecrire_json_atomique(
+            dossier / "commande.json",
+            {
+                "schema_version": SCHEMA_COMMANDE_VERSION,
+                "id": "cmd-leg",
+                "depot": "trone",
+                "titre": "Ancienne commande",
+                "voie": "normale",
+                "etat": "spec_en_cours",
+                "revision": 1,
+                "cree_le": "2026-12-20T10:00:00+01:00",
+                "modifie_le": "2026-12-20T10:00:00+01:00",
+                "cles_idempotence": {},
+                "historique_etats": [],
+            },
+        )
+        cmd = lire_commande(tmp_path, "cmd-leg")
+        assert cmd["nature"] == "modification"
+        liste = lister_commandes(tmp_path)
+        assert len(liste) == 1
+        assert liste[0]["nature"] == "modification"
+
+        # Une commande legacy (modification) ne peut pas transiter vers un état d'orchestration
+        cmd_echec, _ = transitionner(
+            tmp_path, "cmd-leg", Etat.ECHEC, revision_attendue=1, action="echec"
+        )
+        with pytest.raises(TransitionInterdite):
+            transitionner(
+                tmp_path,
+                "cmd-leg",
+                Etat.ANALYSE_EN_COURS,
+                revision_attendue=cmd_echec["revision"],
+                action="forcer",
+            )
+
+    def test_transition_stockage_entre_natures_refusee(self, tmp_path: Path) -> None:
+        """transitionner() refuse de faire basculer une commande vers un état d'une autre nature."""
+        creer_commande(
+            tmp_path,
+            commande_id="cmd-ana-1",
+            depot="trone",
+            titre="Analyse",
+            demande_markdown="Analyser.",
+            voie="normale",
+            etat_initial=Etat.ANALYSE_EN_COURS,
+            nature=Nature.ANALYSE,
+            conversation_id="conv-20261221-abc123",
+        )
+        cmd_e, _ = transitionner(
+            tmp_path, "cmd-ana-1", Etat.ECHEC, revision_attendue=1, action="echec"
+        )
+        assert cmd_e["nature"] == "analyse"
+        assert cmd_e["conversation_id"] == "conv-20261221-abc123"
+
+        with pytest.raises(TransitionInterdite):
+            transitionner(
+                tmp_path,
+                "cmd-ana-1",
+                Etat.EN_ATTENTE,
+                revision_attendue=2,
+                action="reessayer_mauvaise_nature",
+            )
+        with pytest.raises(TransitionInterdite):
+            transitionner(
+                tmp_path,
+                "cmd-ana-1",
+                Etat.ETUDE_PLAN_EN_COURS,
+                revision_attendue=2,
+                action="reessayer_etude",
+            )
+
+        # Création avec état initial incompatible avec la nature -> refusée
+        with pytest.raises(TransitionInterdite):
+            creer_commande(
+                tmp_path,
+                commande_id="cmd-ko-nat",
+                depot="trone",
+                titre="Incohérent",
+                demande_markdown="Demande.",
+                voie="normale",
+                etat_initial=Etat.SPEC_EN_COURS,
+                nature=Nature.ETUDE,
+            )
+
+    @pytest.mark.parametrize(
+        "conv_invalide",
+        ["", ".", "..", "../secret", ".hidden", "a/b", "a\\b", "conv 1", "conv\n1", "a" * 129],
+    )
+    def test_conversation_id_invalide_refuse(self, tmp_path: Path, conv_invalide: str) -> None:
+        with pytest.raises(DemandeInvalide) as exc:
+            creer_commande(
+                tmp_path,
+                commande_id="cmd-conv-ko",
+                depot="trone",
+                titre="Conv invalide",
+                demande_markdown="Demande.",
+                voie="normale",
+                etat_initial=Etat.ANALYSE_EN_COURS,
+                nature=Nature.ANALYSE,
+                conversation_id=conv_invalide,
+            )
+        assert exc.value.code == "DEMANDE_INVALIDE"
 
 
 class TestBailEtRecuperation:

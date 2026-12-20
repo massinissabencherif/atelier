@@ -20,6 +20,7 @@ from atelier.noyau import (
     abandonner,
     accepter,
     attendre_etape,
+    classer,
     commander,
     corriger_spec,
     etat,
@@ -143,6 +144,11 @@ def _construire_parseur() -> argparse.ArgumentParser:
     p_renv.add_argument("--revision", type=int, default=None)
     p_renv.add_argument("--cle-idempotence", default=None)
 
+    p_cl = sous.add_parser("classer", parents=[commun_sous], help="Classer un rapport prêt")
+    p_cl.add_argument("id", help="Identifiant de la commande")
+    p_cl.add_argument("--revision", type=int, default=None)
+    p_cl.add_argument("--cle-idempotence", default=None)
+
     return parseur
 
 
@@ -151,9 +157,14 @@ def _afficher_commande_lisible(cmd: dict[str, Any]) -> str:
         f"Commande : {cmd['id']}",
         f"Titre    : {cmd['titre']}",
         f"Dépôt    : {cmd['depot']}",
+        f"Nature   : {cmd.get('nature', 'modification')}",
         f"État     : {cmd['etat']} (révision {cmd['revision']})",
         f"Voie     : {cmd['voie']}",
     ]
+    if cmd.get("conversation_id"):
+        lignes.append(f"Conv.    : {cmd['conversation_id']}")
+    if cmd.get("classee"):
+        lignes.append("Classée  : oui")
     if cmd.get("branche"):
         lignes.append(f"Branche  : {cmd['branche']}")
     if cmd.get("head_sha"):
@@ -166,7 +177,7 @@ def _afficher_commande_lisible(cmd: dict[str, Any]) -> str:
         lignes.append(f"Main loc.: {cmd['alerte_main_local']}")
     if cmd.get("passes_count"):
         lignes.append(f"Passes   : {cmd['passes_count']}")
-    action_suiv = prochaine_action_massi(str(cmd["etat"]))
+    action_suiv = prochaine_action_massi(str(cmd["etat"]), classee=bool(cmd.get("classee", False)))
     if action_suiv:
         lignes.append(f"Action   : {action_suiv}")
     if cmd.get("bascule_voie_normale"):
@@ -312,6 +323,13 @@ def main(argv: list[str] | None = None) -> int:
             resultat = renvoyer(
                 args.id,
                 args.remarque,
+                config=cfg,
+                revision=args.revision,
+                cle_idempotence=args.cle_idempotence,
+            )
+        elif sc == "classer":
+            resultat = classer(
+                args.id,
                 config=cfg,
                 revision=args.revision,
                 cle_idempotence=args.cle_idempotence,

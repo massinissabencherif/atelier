@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import secrets
 import subprocess
 import tempfile
@@ -16,8 +17,25 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from atelier.erreurs import BailPerdu, CommandeIntrouvable, ErreurStockage, RevisionPerimee
-from atelier.etats import ETATS_ACTIFS, ETATS_INITIAUX, Etat, valider_transition
+from atelier.erreurs import (
+    BailPerdu,
+    CommandeIntrouvable,
+    DemandeInvalide,
+    ErreurStockage,
+    RevisionPerimee,
+    TransitionInterdite,
+)
+from atelier.etats import (
+    ETATS_ACTIFS,
+    ETATS_INITIAUX,
+    ETATS_INITIAUX_PAR_NATURE,
+    NATURE_DEFAUT,
+    Etat,
+    Nature,
+    valider_transition,
+)
+
+_CONVERSATION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 
 SCHEMA_COMMANDE_VERSION = 1
 SCHEMA_BAIL_VERSION = 1
@@ -227,6 +245,8 @@ def _construire_entree_outbox(
                 "id": str(commande["id"]),
                 "depot": str(commande["depot"]),
                 "titre": commande.get("titre"),
+                "nature": commande.get("nature", NATURE_DEFAUT.value),
+                "conversation_id": commande.get("conversation_id"),
                 "voie": commande.get("voie"),
                 "revision": int(commande["revision"]),
                 "base_sha": commande.get("base_sha"),
@@ -334,6 +354,18 @@ def reconcilier_outbox_commande(
     return reconcilies
 
 
+def valider_conversation_id(conversation_id: str | None) -> str | None:
+    """Valide un identifiant de conversation de l'assistant (ou None si absent)."""
+    if conversation_id is None:
+        return None
+    if not isinstance(conversation_id, str) or not _CONVERSATION_ID_RE.fullmatch(conversation_id):
+        raise DemandeInvalide(
+            f"Identifiant de conversation invalide : {conversation_id!r}",
+            details={"conversation_id": conversation_id},
+        )
+    return conversation_id
+
+
 def dossier_de_commande(dossier_commandes: Path, commande_id: str) -> Path:
     if (
         not commande_id
@@ -368,6 +400,8 @@ def _lire_commande_sans_verrou(dossier: Path, commande_id: str) -> dict[str, Any
             f"commande.json corrompu pour {commande_id}",
             details={"commande_id": commande_id},
         )
+    if donnees.get("nature") is None:
+        donnees["nature"] = NATURE_DEFAUT.value
     return donnees
 
 
@@ -434,6 +468,8 @@ def creer_commande(
     demande_markdown: str,
     voie: str,
     etat_initial: Etat,
+    nature: Nature | str = NATURE_DEFAUT,
+    conversation_id: str | None = None,
     base_sha: str | None = None,
     idee_id: str | None = None,
     cle_idempotence: str | None = None,
@@ -441,10 +477,27 @@ def creer_commande(
     delai_grace_s: int = DELAI_GRACE_DEMARRAGE_S,
 ) -> dict[str, Any]:
     """Crée une nouvelle commande de manière atomique (outbox -> bail démarrage -> état -> journal)."""
+    try:
+        nature_norm = nature if isinstance(nature, Nature) else Nature(str(nature))
+    except ValueError as exc:
+        raise DemandeInvalide(
+            f"Nature de commande invalide : {nature!r}",
+            details={"nature": nature},
+        ) from exc
+    conv_id = valider_conversation_id(conversation_id)
     if etat_initial not in ETATS_INITIAUX:
         raise ErreurStockage(
             f"État initial invalide : {etat_initial!r}",
             details={"etat_initial": str(etat_initial)},
+        )
+    if etat_initial not in ETATS_INITIAUX_PAR_NATURE[nature_norm]:
+        raise TransitionInterdite(
+            f"État initial {etat_initial.value!r} incompatible avec la nature {nature_norm.value!r}",
+            details={
+                "etat_initial": etat_initial.value,
+                "nature": nature_norm.value,
+                "autorises": sorted(e.value for e in ETATS_INITIAUX_PAR_NATURE[nature_norm]),
+            },
         )
     dossier = dossier_de_commande(dossier_commandes, commande_id)
     dossier.mkdir(parents=True, exist_ok=True)
@@ -463,6 +516,9 @@ def creer_commande(
             "id": commande_id,
             "depot": depot,
             "titre": titre,
+            "nature": nature_norm.value,
+            "conversation_id": conv_id,
+            "classee": False,
             "voie": voie,
             "etat": etat_initial.value,
             "revision": 1,
@@ -505,9 +561,10 @@ def creer_commande(
                 }
             ],
         }
-        evenement = {
+        evenement: dict[str, Any] = {
             "type": "creation",
             "commande_id": commande_id,
+            "nature": nature_norm.value,
             "action": "commander",
             "etat_precedent": None,
             "etat_nouveau": etat_initial.value,
@@ -516,6 +573,8 @@ def creer_commande(
             "cle_idempotence": cle,
             "ts": maintenant,
         }
+        if conv_id is not None:
+            evenement["conversation_id"] = conv_id
         entree_outbox = _construire_entree_outbox(
             commande,
             evenement_journal=evenement,
@@ -552,6 +611,8 @@ def creer_commande_idempotente(
     demande_markdown: str,
     voie: str,
     etat_initial: Etat,
+    nature: Nature | str = NATURE_DEFAUT,
+    conversation_id: str | None = None,
     base_sha: str | None = None,
     idee_id: str | None = None,
     cle_idempotence: str | None = None,
@@ -578,6 +639,8 @@ def creer_commande_idempotente(
                     demande_markdown=demande_markdown,
                     voie=voie,
                     etat_initial=etat_initial,
+                    nature=nature,
+                    conversation_id=conversation_id,
                     base_sha=base_sha,
                     idee_id=idee_id,
                     cle_idempotence=cle_idempotence,
@@ -688,7 +751,11 @@ def _transitionner_verrouille(
                 },
             )
 
-    etat_source, etat_cible = valider_transition(commande["etat"], nouvel_etat)
+    etat_source, etat_cible = valider_transition(
+        commande["etat"],
+        nouvel_etat,
+        nature=commande.get("nature", NATURE_DEFAUT.value),
+    )
 
     maintenant = horodatage_iso(moment)
     nouvelle_revision = revision_actuelle + 1
@@ -698,7 +765,16 @@ def _transitionner_verrouille(
 
     if mises_a_jour:
         for k, v in mises_a_jour.items():
-            if k in ("id", "schema_version", "revision", "etat", "cles_idempotence", "historique_etats"):
+            if k in (
+                "id",
+                "schema_version",
+                "revision",
+                "etat",
+                "nature",
+                "conversation_id",
+                "cles_idempotence",
+                "historique_etats",
+            ):
                 continue
             commande[k] = v
 
@@ -834,6 +910,100 @@ def transitionner(
             delai_grace_s=delai_grace_s,
             renouveler_bail_duree_s=renouveler_bail_duree_s,
         )
+
+
+def classer_commande(
+    dossier_commandes: Path,
+    commande_id: str,
+    *,
+    revision_attendue: int | None = None,
+    cle_idempotence: str | None = None,
+    details_journal: dict[str, Any] | None = None,
+    details_archives: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Pose `classee: true` sur une commande en état `rapport_pret` (idempotent, sous verrou)."""
+    dossier = dossier_de_commande(dossier_commandes, commande_id)
+    if not dossier.is_dir():
+        raise CommandeIntrouvable(
+            f"Commande introuvable : {commande_id}",
+            details={"commande_id": commande_id},
+        )
+    with verrou_commande(dossier):
+        commande = _lire_commande_sans_verrou(dossier, commande_id)
+        if commande["etat"] != Etat.RAPPORT_PRET.value:
+            raise TransitionInterdite(
+                f"Impossible de classer une commande dans l'état {commande['etat']!r} "
+                f"(attendu : {Etat.RAPPORT_PRET.value!r})",
+                details={
+                    "commande_id": commande_id,
+                    "etat": commande["etat"],
+                    "etat_attendu": Etat.RAPPORT_PRET.value,
+                },
+            )
+
+        cles = commande.get("cles_idempotence", {})
+        if cle_idempotence is not None and cle_idempotence in cles:
+            return commande, True
+        if bool(commande.get("classee", False)):
+            return commande, True
+
+        revision_actuelle = int(commande["revision"])
+        if revision_attendue is not None and revision_actuelle != revision_attendue:
+            raise RevisionPerimee(
+                f"Révision périmée pour {commande_id} : attendue {revision_attendue}, actuelle {revision_actuelle}",
+                details={
+                    "commande_id": commande_id,
+                    "revision_attendue": revision_attendue,
+                    "revision_actuelle": revision_actuelle,
+                    "etat_actuel": commande["etat"],
+                },
+            )
+
+        moment = maintenant_paris()
+        maintenant = horodatage_iso(moment)
+        nouvelle_revision = revision_actuelle + 1
+        cle = cle_idempotence or cle_idempotence_action(commande_id, revision_actuelle, "classer")
+
+        commande["classee"] = True
+        commande["classee_le"] = maintenant
+        commande["revision"] = nouvelle_revision
+        commande["modifie_le"] = maintenant
+        cles[cle] = {
+            "action": "classer",
+            "etat_precedent": Etat.RAPPORT_PRET.value,
+            "etat_cible": Etat.RAPPORT_PRET.value,
+            "revision": nouvelle_revision,
+            "ts": maintenant,
+        }
+        commande["cles_idempotence"] = cles
+
+        evenement: dict[str, Any] = {
+            "type": "action",
+            "commande_id": commande_id,
+            "action": "classer",
+            "etat_precedent": Etat.RAPPORT_PRET.value,
+            "etat_nouveau": Etat.RAPPORT_PRET.value,
+            "revision": nouvelle_revision,
+            "cle_idempotence": cle,
+            "ts": maintenant,
+        }
+        if details_journal:
+            evenement["details"] = dict(details_journal)
+
+        details_arch = details_archives if details_archives is not None else details_journal
+        entree_outbox = _construire_entree_outbox(
+            commande,
+            evenement_journal=evenement,
+            etat_precedent=Etat.RAPPORT_PRET.value,
+            etat_nouveau=Etat.RAPPORT_PRET.value,
+            action="classer",
+            cle_idempotence=cle_idempotence,
+            details_archives=details_arch,
+        )
+        _ecrire_outbox_verrouille(dossier, entree_outbox)
+        ecrire_json_atomique(dossier / "commande.json", commande)
+        ajouter_journal(dossier, evenement)
+        return commande, False
 
 
 def ecrire_resultat_sous_verrou(

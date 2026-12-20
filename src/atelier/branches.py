@@ -49,6 +49,90 @@ def ref_branche_commande(commande_id: str) -> str:
     return f"refs/heads/atelier/{commande_id}"
 
 
+def nom_branche_etude(commande_id: str, variante: str) -> str:
+    return f"etude/{commande_id}/{variante}"
+
+
+def ref_branche_etude(commande_id: str, variante: str) -> str:
+    return f"refs/heads/etude/{commande_id}/{variante}"
+
+
+def lister_branches_etude(depot: Path, commande_id: str) -> list[str]:
+    """Liste les branches locales `etude/<commande_id>/*` dans le dépôt."""
+    _valider_ref_git(f"refs/heads/etude/{commande_id}")
+    prefixe_ref = f"refs/heads/etude/{commande_id}/"
+    res = _git(depot, ["for-each-ref", "--format=%(refname)", prefixe_ref])
+    if res.returncode != 0:
+        raise ErreurBranche(
+            f"Impossible de lister les branches d'étude pour {commande_id} : {res.stderr.strip()}",
+            code="ERREUR_GIT",
+            details={"depot": str(depot), "commande_id": commande_id, "stderr": res.stderr.strip()},
+        )
+    branches: list[str] = []
+    for ligne in res.stdout.splitlines():
+        ref = ligne.strip()
+        if ref.startswith(prefixe_ref):
+            branches.append(ref.removeprefix("refs/heads/"))
+    return sorted(branches)
+
+
+def supprimer_branches_etude(depot: Path, commande_id: str) -> list[str]:
+    """Supprime localement toutes les branches `etude/<commande_id>/*` (aucun push, aucun remote).
+
+    Renvoie la liste triée des noms courts des branches supprimées.
+    """
+    _valider_ref_git(f"refs/heads/etude/{commande_id}")
+    prefixe_ref = f"refs/heads/etude/{commande_id}/"
+    res = _git(depot, ["for-each-ref", "--format=%(refname) %(objectname)", prefixe_ref])
+    if res.returncode != 0:
+        raise ErreurBranche(
+            f"Impossible de lister les branches d'étude pour {commande_id} : {res.stderr.strip()}",
+            code="ERREUR_GIT",
+            details={"depot": str(depot), "commande_id": commande_id, "stderr": res.stderr.strip()},
+        )
+
+    cibles: list[tuple[str, str]] = []
+    for ligne in res.stdout.splitlines():
+        texte = ligne.strip()
+        if not texte:
+            continue
+        parties = texte.split(" ", 1)
+        if len(parties) != 2:
+            continue
+        ref, sha = parties[0].strip(), parties[1].strip()
+        if ref.startswith(prefixe_ref) and sha:
+            cibles.append((ref, sha))
+
+    if not cibles:
+        return []
+
+    head_res = _git(depot, ["symbolic-ref", "-q", "HEAD"])
+    head_ref = head_res.stdout.strip() if head_res.returncode == 0 else ""
+
+    supprimees: list[str] = []
+    for ref, sha in sorted(cibles):
+        if head_ref and ref == head_ref:
+            raise ErreurBranche(
+                f"Impossible de supprimer la branche d'étude actuellement cochée : {ref}",
+                code="BRANCHE_ACTIVE",
+                details={"depot": str(depot), "commande_id": commande_id, "ref": ref},
+            )
+        del_res = _git(depot, ["update-ref", "-d", ref, sha])
+        if del_res.returncode != 0:
+            raise ErreurBranche(
+                f"Impossible de supprimer la branche locale {ref} : {del_res.stderr.strip()}",
+                code="ERREUR_GIT",
+                details={
+                    "depot": str(depot),
+                    "commande_id": commande_id,
+                    "ref": ref,
+                    "stderr": del_res.stderr.strip(),
+                },
+            )
+        supprimees.append(ref.removeprefix("refs/heads/"))
+    return supprimees
+
+
 def _git(depot: Path, args: list[str], *, binaire: bool = False) -> subprocess.CompletedProcess:
     try:
         return subprocess.run(

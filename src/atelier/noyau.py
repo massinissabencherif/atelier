@@ -27,7 +27,7 @@ from atelier.acceptation import (
     reessayer_push,
 )
 from atelier.architecte import rediger_livraison, rediger_plan, rediger_spec
-from atelier.branches import ref_branche_commande, resoudre_ref
+from atelier.branches import ref_branche_commande, resoudre_ref, supprimer_branches_etude
 from atelier.config import Config, DepotDeclare, charger_config
 from atelier.erreurs import (
     BailPerdu,
@@ -40,7 +40,7 @@ from atelier.erreurs import (
     RevisionPerimee,
     TransitionInterdite,
 )
-from atelier.etats import ETATS_ACTIFS, Etat
+from atelier.etats import ETATS_ACTIFS, NATURE_DEFAUT, Etat, Nature
 from atelier.fabrication import charger_etat_passe, executer_fabrication, numero_passe_courante
 from atelier.livraison import (
     construire_carte_livraison,
@@ -57,6 +57,7 @@ from atelier.stockage import (
     _lire_commande_sans_verrou,
     activer_bail,
     bail_est_expire,
+    classer_commande,
     cle_idempotence_action,
     creer_commande_idempotente,
     dossier_de_commande,
@@ -884,6 +885,7 @@ def commander(
     texte: str | None = None,
     idee: str | None = None,
     rapide: bool = False,
+    conversation_id: str | None = None,
     config: Config | None = None,
     cle_idempotence: str | None = None,
     lancer_travailleur: bool = True,
@@ -928,6 +930,8 @@ def commander(
         demande_markdown=demande_md,
         voie=voie,
         etat_initial=etat_initial,
+        nature=Nature.MODIFICATION,
+        conversation_id=conversation_id,
         base_sha=_base_sha_depot(depot_obj),
         idee_id=idee_id,
         cle_idempotence=cle_idempotence,
@@ -1138,15 +1142,31 @@ def reessayer(
             reconcilier_fn=reconcilier_commande,
         )
 
+    nature = str(cmd.get("nature") or NATURE_DEFAUT.value)
     etape_echec = cmd.get("etape_echec")
-    if etat_avant == Etat.ECHEC.value and etape_echec == Etat.SPEC_EN_COURS.value:
+    if nature == Nature.ANALYSE.value:
+        if etat_avant == Etat.ECHEC.value and etape_echec == Etat.RAPPORT_EN_COURS.value:
+            cible = Etat.RAPPORT_EN_COURS
+        else:
+            cible = Etat.ANALYSE_EN_COURS
+    elif nature == Nature.ETUDE.value:
+        if etat_avant == Etat.ECHEC.value and etape_echec in (
+            Etat.ETUDE_PLAN_EN_COURS.value,
+            Etat.ETUDE_FABRICATION.value,
+            Etat.ETUDE_EXECUTION.value,
+            Etat.RAPPORT_EN_COURS.value,
+        ):
+            cible = Etat(str(etape_echec))
+        else:
+            cible = Etat.ETUDE_PLAN_EN_COURS
+    elif etat_avant == Etat.ECHEC.value and etape_echec == Etat.SPEC_EN_COURS.value:
         cible = Etat.SPEC_EN_COURS
     elif etat_avant == Etat.ECHEC.value and etape_echec == Etat.PLAN_EN_COURS.value:
         cible = Etat.PLAN_EN_COURS
     else:
         cible = Etat.EN_ATTENTE
 
-    va_lancer = lancer_travailleur and cible in (Etat.SPEC_EN_COURS, Etat.PLAN_EN_COURS)
+    va_lancer = lancer_travailleur and cible in ETATS_ACTIFS
     jeton_bail = secrets.token_hex(16) if va_lancer else None
 
     cmd_maj, deja = transitionner(
@@ -1261,13 +1281,7 @@ def reprendre(
             details={"commande_id": commande_id},
         )
     cible = Etat(etape_nom)
-    if cible not in (
-        Etat.SPEC_EN_COURS,
-        Etat.PLAN_EN_COURS,
-        Etat.EN_FABRICATION,
-        Etat.VERIFICATION,
-        Etat.INTEGRATION,
-    ):
+    if cible not in ETATS_ACTIFS:
         raise TransitionInterdite(
             f"Impossible de reprendre l'étape {cible.value!r}",
             details={"commande_id": commande_id, "etape": cible.value},
@@ -1634,3 +1648,93 @@ def accepter(
             lanceur_enclume=lanceur_enclume,
             verrou_depot_deja_tenu=True,
         )
+
+
+def _est_depot_git(chemin: Path) -> bool:
+    if not chemin.is_dir():
+        return False
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(chemin), "rev-parse", "--git-dir"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def classer(
+    commande_id: str,
+    *,
+    config: Config | None = None,
+    revision: int | None = None,
+    cle_idempotence: str | None = None,
+) -> dict[str, Any]:
+    """Classe une commande dont le rapport est prêt (`rapport_pret`, idempotent).
+
+    Pour une commande de nature `etude`, supprime localement ses branches `etude/<id>/*`
+    sans jamais pousser ni toucher au dépôt distant.
+    """
+    cfg = config or charger_config()
+    _verifier_baux_et_recuperer(cfg)
+    cmd = lire_commande(cfg.dossier_commandes, commande_id)
+
+    if cmd["etat"] != Etat.RAPPORT_PRET.value:
+        raise TransitionInterdite(
+            f"Impossible de classer une commande dans l'état {cmd['etat']!r} "
+            f"(attendu : {Etat.RAPPORT_PRET.value!r})",
+            details={
+                "commande_id": commande_id,
+                "etat": cmd["etat"],
+                "etat_attendu": Etat.RAPPORT_PRET.value,
+            },
+        )
+
+    est_deja_classee = bool(cmd.get("classee", False))
+    cles = cmd.get("cles_idempotence", {})
+    cle_eff = (
+        cle_idempotence
+        if cle_idempotence is not None
+        else (
+            cle_idempotence_action(commande_id, revision, "classer")
+            if revision is not None
+            else None
+        )
+    )
+    if (
+        not est_deja_classee
+        and (cle_eff is None or cle_eff not in cles)
+        and revision is not None
+        and int(cmd["revision"]) != revision
+    ):
+        raise RevisionPerimee(
+            f"Révision périmée pour {commande_id} : attendue {revision}, actuelle {cmd['revision']}",
+            details={
+                "commande_id": commande_id,
+                "revision_attendue": revision,
+                "revision_actuelle": int(cmd["revision"]),
+                "etat_actuel": cmd["etat"],
+            },
+        )
+
+    branches_supprimees: list[str] = []
+    if str(cmd.get("nature") or NATURE_DEFAUT.value) == Nature.ETUDE.value:
+        depot = cfg.depots.get(str(cmd["depot"]))
+        if depot is not None and _est_depot_git(depot.chemin):
+            branches_supprimees = supprimer_branches_etude(depot.chemin, commande_id)
+
+    details = {"branches_supprimees": branches_supprimees} if branches_supprimees else None
+    cmd_maj, _deja = classer_commande(
+        cfg.dossier_commandes,
+        commande_id,
+        revision_attendue=revision,
+        cle_idempotence=cle_eff,
+        details_journal=details,
+        details_archives=details,
+    )
+    reconcilier_commande(cfg, commande_id)
+    return cmd_maj

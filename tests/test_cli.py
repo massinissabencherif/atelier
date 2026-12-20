@@ -195,3 +195,54 @@ class TestCliAtelier:
         assert res_re["ok"] is True
         assert res_re["donnees"]["etat"] == "acceptee"
         assert res_re["donnees"]["merge_sha"] == res_acc["donnees"]["merge_sha_en_attente"]
+
+    def test_cli_classer_rapport_pret_et_refus(
+        self, env_atelier: dict[str, Any], capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from atelier.etats import Etat, Nature
+        from atelier.stockage import acquerir_bail, creer_commande, liberer_bail, transitionner
+
+        cfg = env_atelier["config"]
+        creer_commande(
+            cfg.dossier_commandes,
+            commande_id="ana-cli-1",
+            depot="trone",
+            titre="Analyse CLI",
+            demande_markdown="Analyser.",
+            voie="normale",
+            etat_initial=Etat.ANALYSE_EN_COURS,
+            nature=Nature.ANALYSE,
+            conversation_id="conv-cli-1",
+        )
+        bail = acquerir_bail(
+            cfg.dossier_commandes / "ana-cli-1", "ana-cli-1", Etat.ANALYSE_EN_COURS, duree_s=120
+        )
+
+        # Refus en analyse_en_cours
+        assert main(["classer", "ana-cli-1", "--json"]) == 1
+        err = json.loads(capsys.readouterr().out)
+        assert err["ok"] is False
+        assert err["erreur"]["code"] == "TRANSITION_INTERDITE"
+        liberer_bail(cfg.dossier_commandes / "ana-cli-1", bail["jeton"])
+
+        # Passage à rapport_pret puis classer en JSON et en sortie lisible (idempotent)
+        transitionner(
+            cfg.dossier_commandes, "ana-cli-1", Etat.RAPPORT_EN_COURS, revision_attendue=1, action="cons"
+        )
+        transitionner(
+            cfg.dossier_commandes, "ana-cli-1", Etat.RAPPORT_PRET, revision_attendue=2, action="rap"
+        )
+
+        assert main(["classer", "ana-cli-1", "--json"]) == 0
+        res = json.loads(capsys.readouterr().out)
+        assert res["version_api"] == 1
+        assert res["ok"] is True
+        assert res["donnees"]["classee"] is True
+        assert res["donnees"]["etat"] == "rapport_pret"
+
+        # Sortie lisible en français (idempotente)
+        assert main(["classer", "ana-cli-1"]) == 0
+        out = capsys.readouterr().out
+        assert "ana-cli-1" in out
+        assert "rapport_pret" in out
+        assert "oui" in out.lower()
