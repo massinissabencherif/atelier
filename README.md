@@ -54,7 +54,7 @@ bail_grace_demarrage_s = 30
 [depots.trone]
 chemin = "~/Desktop/trone"
 visibilite = "public"       # "public" ou "prive"
-image = "enclume-python"
+image = "python"         # "python", "node" ou "calcul" (images de l'Enclume)
 reseau = "paquets"          # "aucun", ou "paquets" uniquement si public
 cartouche = "tests-python"  # facultatif
 
