@@ -278,3 +278,12 @@ bail_duree_s = 60
         "binaire_claude": binaire,
         "definir_comportement": definir_comportement,
     }
+
+
+@pytest.fixture(autouse=True)
+def _git_local_autorise(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Dans l'Enclume, `GIT_ALLOW_PROTOCOL=https` interdit les dépôts locaux (`file`).
+
+    Les tests poussent vers des dépôts nus temporaires : on lève cette restriction pour eux seuls.
+    """
+    monkeypatch.delenv("GIT_ALLOW_PROTOCOL", raising=False)
