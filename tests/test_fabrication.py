@@ -34,7 +34,8 @@ from archives.registre import Registre
 
 from atelier.branches import resoudre_ref, tete_main
 from atelier.config import charger_config
-from atelier.erreurs import BailPerdu
+from atelier.erreurs import BailPerdu, ErreurDelegation
+from atelier.fabrication import analyser_verdict_relecture, lire_resultat_delegation
 from atelier.etats import Etat
 from atelier.noyau import (
     attendre_etape,
@@ -187,6 +188,7 @@ resultat = {{
     "jetons": int(etape.get("jetons", 1000)),
     "rapport": "rapport.md",
 }}
+resultat.update(etape.get("resultat_override", {{}}))
 (dossier_rep / "resultat.json").write_text(json.dumps(resultat, ensure_ascii=False, indent=2), encoding="utf-8")
 
 prefixe = "Succès" if ok else "Échec"
@@ -542,6 +544,155 @@ class TestQuotasEnFabrication:
 
 
 class TestSecuriteBranchesEtRelecture:
+    @staticmethod
+    def _resultat_delegation_valide() -> dict[str, Any]:
+        return {
+            "ok": True,
+            "raison": None,
+            "agent": "codex",
+            "mode": "developpement",
+            "chantier": "atelier-cmd",
+            "titre": "Tâche",
+            "branche": "ia/codex/tache",
+            "duree_s": 1,
+            "jetons": 10,
+            "rapport": "rapport.md",
+        }
+
+    @staticmethod
+    def _lire_resultat_test(rapport: Path) -> dict[str, Any]:
+        return lire_resultat_delegation(
+            rapport,
+            agent_attendu="codex",
+            mode_attendu="developpement",
+            chantier_attendu="atelier-cmd",
+            titre_attendu="Tâche",
+        )
+
+    def test_verdict_est_derniere_ligne_du_compte_rendu_malgre_les_sous_titres(self) -> None:
+        rapport = """# Rapport de délégation — Relecture
+
+## Compte rendu
+
+## Verdict : à reprendre
+
+### Bloquants
+
+- premier constat
+
+## Autres observations
+
+- détail utile
+
+VERDICT: bloquants=1
+
+## Fichiers modifiés
+
+```
+src/app.py | 2 +-
+```
+
+## Espace conservé
+
+`/tmp/espace`
+"""
+        assert analyser_verdict_relecture(rapport) == (1, "VERDICT: bloquants=1")
+        assert analyser_verdict_relecture(
+            "## Compte rendu\n\nVERDICT: bloquants=1 "
+        ) == ("inconnu", None)
+
+    def test_resultat_json_incoherent_avec_appel_est_refuse(self, tmp_path: Path) -> None:
+        rapport = tmp_path / "rapport.md"
+        rapport.write_text("rapport\n", encoding="utf-8")
+        resultat = self._resultat_delegation_valide()
+        (tmp_path / "resultat.json").write_text(json.dumps(resultat), encoding="utf-8")
+
+        with pytest.raises(ErreurDelegation) as exc:
+            lire_resultat_delegation(
+                rapport,
+                agent_attendu="antigravity",
+                mode_attendu="developpement",
+                chantier_attendu="atelier-cmd",
+                titre_attendu="Tâche",
+            )
+
+        assert exc.value.code == "RESULTAT_DELEGATION_INVALIDE"
+        assert "agent" in exc.value.message
+
+    def test_resultat_json_exige_tous_les_champs_et_leurs_types(self, tmp_path: Path) -> None:
+        rapport = tmp_path / "rapport.md"
+        rapport.write_text("rapport\n", encoding="utf-8")
+        chemin_resultat = tmp_path / "resultat.json"
+        valide = self._resultat_delegation_valide()
+
+        for champ in valide:
+            incomplet = dict(valide)
+            incomplet.pop(champ)
+            chemin_resultat.write_text(json.dumps(incomplet), encoding="utf-8")
+            with pytest.raises(ErreurDelegation, match="champs manquants"):
+                self._lire_resultat_test(rapport)
+
+        valeurs_invalides = {
+            "ok": 1,
+            "raison": [],
+            "agent": None,
+            "mode": None,
+            "chantier": None,
+            "titre": None,
+            "branche": 12,
+            "duree_s": True,
+            "jetons": -1,
+            "rapport": None,
+        }
+        for champ, valeur in valeurs_invalides.items():
+            mal_type = dict(valide, **{champ: valeur})
+            chemin_resultat.write_text(json.dumps(mal_type), encoding="utf-8")
+            with pytest.raises(ErreurDelegation) as exc:
+                self._lire_resultat_test(rapport)
+            assert exc.value.details["champ"] == champ
+
+    @pytest.mark.parametrize("champ", ["agent", "mode", "chantier", "titre"])
+    def test_resultat_json_concorde_avec_chaque_parametre_appel(
+        self, tmp_path: Path, champ: str
+    ) -> None:
+        rapport = tmp_path / "rapport.md"
+        rapport.write_text("rapport\n", encoding="utf-8")
+        resultat = self._resultat_delegation_valide()
+        resultat[champ] = "inattendu"
+        (tmp_path / "resultat.json").write_text(json.dumps(resultat), encoding="utf-8")
+
+        with pytest.raises(ErreurDelegation) as exc:
+            self._lire_resultat_test(rapport)
+
+        assert exc.value.details["champ"] == champ
+
+    def test_resultat_json_refuse_branche_d_un_autre_agent(self, tmp_path: Path) -> None:
+        rapport = tmp_path / "rapport.md"
+        rapport.write_text("rapport\n", encoding="utf-8")
+        resultat = self._resultat_delegation_valide()
+        resultat["branche"] = "ia/antigravity/tache"
+        (tmp_path / "resultat.json").write_text(json.dumps(resultat), encoding="utf-8")
+
+        with pytest.raises(ErreurDelegation, match="branche inattendue"):
+            self._lire_resultat_test(rapport)
+
+    def test_succes_developpement_sans_branche_livree_est_un_echec(self, tmp_path: Path) -> None:
+        env = _creer_env_fabrication(
+            tmp_path,
+            par_role_claude={
+                "spec": {"json": spec_valide_exemple()},
+                "plan": {"json": plan_valide_exemple(taille="petite", nb_taches=1, cartouche=None)},
+                "livraison": {"json": livraison_valide_exemple()},
+            },
+            etapes_delegue=[{"ok": True}],
+        )
+        cmd_att = _preparer_commande_en_attente(env, rapide=True)
+
+        res = _executer_fabrication_synchrone(env, cmd_att["id"])
+
+        assert res["etat"] == "echec"
+        assert "aucune branche livrée" in str(res["motif_echec"])
+
     def test_delegation_hors_fichiers_autorises_echoue_sans_avancer_branche(self, tmp_path: Path) -> None:
         env = _creer_env_fabrication(
             tmp_path,
@@ -655,6 +806,84 @@ class TestSecuriteBranchesEtRelecture:
         assert carte["correction"] is None
         assert carte["apercu_autorise"] is False
         assert "bloquants=inconnu" in (dossier / "passes" / "1" / "livraison.md").read_text(encoding="utf-8")
+
+    def test_crash_apres_update_ref_est_repris_sans_rejouer_la_tache(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        env = _creer_env_fabrication(
+            tmp_path,
+            par_role_claude={
+                "spec": {"json": spec_valide_exemple()},
+                "plan": {"json": plan_valide_exemple(taille="petite", nb_taches=1, cartouche=None)},
+                "livraison": {"json": livraison_valide_exemple()},
+            },
+            etapes_delegue=[
+                {"ok": True, "modifications": {"src/app.py": "x = 77\n"}},
+                {"ok": True, "compte_rendu": "RAS\nVERDICT: bloquants=0"},
+            ],
+        )
+        cfg = env["config"]
+        cmd_att = _preparer_commande_en_attente(env, rapide=True)
+        dossier = cfg.dossier_commandes / cmd_att["id"]
+        cmd_fab = lancer_fabrication(cmd_att["id"], config=cfg, lancer_travailleur=False)
+        bail1 = acquerir_bail(dossier, cmd_att["id"], Etat.EN_FABRICATION, duree_s=60)
+
+        import atelier.fabrication as fabrication
+
+        ecrire_original = fabrication.ecrire_json_atomique
+        crash_effectue = False
+
+        class _CrashSimule(BaseException):
+            pass
+
+        def _ecrire_avec_crash(chemin: Path, donnees: dict[str, Any]) -> None:
+            nonlocal crash_effectue
+            if (
+                not crash_effectue
+                and chemin.name == "etat_passe.json"
+                and donnees.get("index_tache_suivante") == 1
+            ):
+                crash_effectue = True
+                raise _CrashSimule("crash simulé après update-ref")
+            ecrire_original(chemin, donnees)
+
+        monkeypatch.setattr(fabrication, "ecrire_json_atomique", _ecrire_avec_crash)
+        with pytest.raises(_CrashSimule, match="crash simulé"):
+            executer_etape(
+                cfg,
+                cmd_att["id"],
+                Etat.EN_FABRICATION,
+                revision_attendue=int(cmd_fab["revision"]),
+                jeton_bail=bail1["jeton"],
+                lecteur_quotas=lambda: _vigie_json(20.0, 20.0),
+                lanceur_enclume=lambda **_kw: ResultatEnclume(0, "e", None, "ok", None),
+            )
+        (dossier / "bail.json").unlink(missing_ok=True)
+        monkeypatch.setattr(fabrication, "ecrire_json_atomique", ecrire_original)
+
+        etat_avant_reprise = json.loads(
+            (dossier / "passes" / "1" / "etat_passe.json").read_text(encoding="utf-8")
+        )
+        assert etat_avant_reprise["index_tache_suivante"] == 0
+        assert (dossier / "passes" / "1" / "intention_avance.json").is_file()
+
+        bail2 = acquerir_bail(dossier, cmd_att["id"], Etat.EN_FABRICATION, duree_s=60)
+        try:
+            fin = executer_etape(
+                cfg,
+                cmd_att["id"],
+                Etat.EN_FABRICATION,
+                revision_attendue=int(cmd_fab["revision"]),
+                jeton_bail=bail2["jeton"],
+                lecteur_quotas=lambda: _vigie_json(20.0, 20.0),
+                lanceur_enclume=lambda **_kw: ResultatEnclume(0, "e", None, "ok", None),
+            )
+        finally:
+            (dossier / "bail.json").unlink(missing_ok=True)
+
+        assert fin["etat"] == "livree"
+        assert len(env["lire_traces_delegue"]()) == 2
+        assert not (dossier / "passes" / "1" / "intention_avance.json").exists()
 
 
 class TestEnclumeInfraVsTestsEtRenvoi:

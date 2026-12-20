@@ -103,17 +103,29 @@ def creer_branche_commande(
     *,
     base_sha: str | None = None,
 ) -> tuple[str, str]:
-    """Crée `atelier/<id>` au `base_sha` (tête de `main` par défaut) si elle n'existe pas encore.
+    """Crée `atelier/<id>` à la tête attendue, ou vérifie strictement la ref préexistante.
 
-    Renvoie `(nom_branche, sha_actuel)`. Si la branche existe déjà, renvoie sa tête actuelle
-    sans la déplacer.
+    Une branche déjà présente n'est idempotente que si elle pointe exactement sur `base_sha`
+    (ou la tête de `main` par défaut). Elle n'est jamais adoptée silencieusement.
     """
     nom = nom_branche_commande(commande_id)
     ref = ref_branche_commande(commande_id)
-    if branche_existe(depot, ref):
-        return nom, resoudre_ref(depot, ref)
-
     sha_cible = resoudre_ref(depot, base_sha) if base_sha else tete_main(depot)
+    if branche_existe(depot, ref):
+        sha_actuel = resoudre_ref(depot, ref)
+        if sha_actuel != sha_cible:
+            raise ErreurBranche(
+                f"Course détectée sur {nom} au démarrage : "
+                f"tête attendue {sha_cible[:12]}, actuelle {sha_actuel[:12]}",
+                code="BRANCHE_COURSE",
+                details={
+                    "branche": nom,
+                    "sha_attendu": sha_cible,
+                    "sha_actuel": sha_actuel,
+                },
+            )
+        return nom, sha_actuel
+
     res = _git(depot, ["update-ref", ref, sha_cible, ZERO_SHA])
     if res.returncode != 0:
         raise ErreurBranche(

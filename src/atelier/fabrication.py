@@ -18,10 +18,13 @@ from atelier.architecte import rediger_plan
 from atelier.branches import (
     avancer_branche_commande,
     creer_branche_commande,
+    fichiers_modifies_et_modes,
     nom_branche_commande,
     ref_branche_commande,
     resoudre_ref,
     tete_main,
+    verifier_descendance,
+    verifier_fichiers_autorises,
 )
 from atelier.config import Config, DepotDeclare
 from atelier.erreurs import BailPerdu, ErreurBranche, ErreurDelegation, RevisionPerimee
@@ -37,9 +40,27 @@ from atelier.stockage import (
 )
 
 SCHEMA_PASSE_VERSION = 1
+SCHEMA_INTENTION_AVANCE_VERSION = 1
 
 _LIGNE_RAPPORT = re.compile(r"^(?:Succès|Échec)\s*—\s*rapport\s*:\s*(.+?)\s*$")
 _LIGNE_VERDICT = re.compile(r"^VERDICT: bloquants=(\d+)$")
+_ANNEXES_IA_DELEGUE = {
+    "## Fichiers modifiés",
+    "## Erreurs de l'agent",
+    "## Espace conservé",
+}
+_CHAMPS_RESULTAT_DELEGATION = {
+    "ok",
+    "raison",
+    "agent",
+    "mode",
+    "chantier",
+    "titre",
+    "branche",
+    "duree_s",
+    "jetons",
+    "rapport",
+}
 
 
 @dataclass(frozen=True)
@@ -75,8 +96,15 @@ def extraire_chemin_rapport(sortie_stdout: str) -> Path | None:
     return None
 
 
-def lire_resultat_delegation(chemin_rapport: Path) -> dict[str, Any]:
-    """Lit et valide `resultat.json` à côté de `rapport.md`."""
+def lire_resultat_delegation(
+    chemin_rapport: Path,
+    *,
+    agent_attendu: str,
+    mode_attendu: str,
+    chantier_attendu: str,
+    titre_attendu: str,
+) -> dict[str, Any]:
+    """Lit `resultat.json`, valide tout son contrat et sa concordance avec l'appel."""
     chemin_res = Path(chemin_rapport).parent / "resultat.json"
     if not chemin_res.is_file():
         raise ErreurDelegation(
@@ -93,12 +121,73 @@ def lire_resultat_delegation(chemin_rapport: Path) -> dict[str, Any]:
             details={"resultat_json": str(chemin_res)},
         ) from exc
 
-    if not isinstance(donnees, dict) or not isinstance(donnees.get("ok"), bool):
+    def _invalide(message: str, *, champ: str | None = None) -> None:
         raise ErreurDelegation(
-            f"resultat.json mal formé (champ booléen 'ok' requis) : {chemin_res}",
+            f"resultat.json invalide : {message} ({chemin_res})",
             code="RESULTAT_DELEGATION_INVALIDE",
-            details={"resultat_json": str(chemin_res)},
+            details={"resultat_json": str(chemin_res), "champ": champ},
         )
+
+    if not isinstance(donnees, dict):
+        _invalide("la racine doit être un objet JSON")
+    champs = set(donnees)
+    if champs != _CHAMPS_RESULTAT_DELEGATION:
+        manquants = sorted(_CHAMPS_RESULTAT_DELEGATION - champs)
+        inconnus = sorted(champs - _CHAMPS_RESULTAT_DELEGATION)
+        _invalide(f"champs manquants={manquants}, champs inconnus={inconnus}")
+
+    if not isinstance(donnees["ok"], bool):
+        _invalide("le champ 'ok' doit être booléen", champ="ok")
+    if donnees["raison"] is not None and not isinstance(donnees["raison"], str):
+        _invalide("le champ 'raison' doit être une chaîne ou null", champ="raison")
+    for champ in ("agent", "mode", "chantier", "titre", "rapport"):
+        if not isinstance(donnees[champ], str) or not donnees[champ]:
+            _invalide(f"le champ {champ!r} doit être une chaîne non vide", champ=champ)
+    if donnees["branche"] is not None and (
+        not isinstance(donnees["branche"], str) or not donnees["branche"]
+    ):
+        _invalide("le champ 'branche' doit être une chaîne non vide ou null", champ="branche")
+    for champ in ("duree_s", "jetons"):
+        valeur = donnees[champ]
+        if not isinstance(valeur, int) or isinstance(valeur, bool) or valeur < 0:
+            _invalide(f"le champ {champ!r} doit être un entier positif ou nul", champ=champ)
+
+    attendus = {
+        "agent": agent_attendu,
+        "mode": mode_attendu,
+        "chantier": chantier_attendu,
+        "titre": titre_attendu,
+    }
+    for champ, attendu in attendus.items():
+        if donnees[champ] != attendu:
+            _invalide(
+                f"le champ {champ!r} ne concorde pas avec l'appel "
+                f"(attendu {attendu!r}, reçu {donnees[champ]!r})",
+                champ=champ,
+            )
+    if donnees["rapport"] != Path(chemin_rapport).name:
+        _invalide("le champ 'rapport' ne désigne pas le rapport lu", champ="rapport")
+
+    if donnees["ok"]:
+        if donnees["raison"] is not None:
+            _invalide("un succès doit avoir raison=null", champ="raison")
+        if mode_attendu == "developpement":
+            branche = donnees["branche"]
+            if branche is None:
+                _invalide("aucune branche livrée pour un succès en développement", champ="branche")
+            prefixe_attendu = f"ia/{agent_attendu}/"
+            if not branche.startswith(prefixe_attendu):
+                _invalide(
+                    f"branche inattendue pour {agent_attendu!r} (préfixe requis {prefixe_attendu!r})",
+                    champ="branche",
+                )
+        elif donnees["branche"] is not None:
+            _invalide("une relecture ne doit pas livrer de branche", champ="branche")
+    else:
+        if not donnees["raison"]:
+            _invalide("un échec doit fournir une raison non vide", champ="raison")
+        if donnees["branche"] is not None:
+            _invalide("un échec ne doit pas livrer de branche", champ="branche")
     return donnees
 
 
@@ -114,20 +203,18 @@ def analyser_verdict_relecture(texte_rapport: str) -> tuple[int | str, str | Non
         if ligne.strip() == "## Compte rendu":
             debut_cr = idx + 1
             break
-    if debut_cr is not None:
-        section: list[str] = []
-        for ligne in lignes[debut_cr:]:
-            if ligne.startswith("## "):
-                break
-            section.append(ligne)
-    else:
-        section = lignes
+    section = lignes[debut_cr:] if debut_cr is not None else lignes
+    # Les sous-titres appartiennent au compte rendu. Seules les annexes standard ajoutées
+    # par ia-delegue en sont exclues.
+    for idx, ligne in enumerate(section):
+        if ligne in _ANNEXES_IA_DELEGUE:
+            section = section[:idx]
+            break
 
     derniere = ""
     for ligne in reversed(section):
-        net = ligne.strip()
-        if net:
-            derniere = net
+        if ligne.strip():
+            derniere = ligne
             break
 
     if not derniere:
@@ -402,7 +489,7 @@ def _avancer_et_sauvegarder_sous_verrou(
     revision_attendue: int,
     evenement_arret: threading.Event | None,
 ) -> tuple[str, tuple[str, ...], dict[str, Any]]:
-    """Vérifie le bail sous verrou, avance `atelier/<id>` par CAS puis persiste `etat_passe.json`."""
+    """Journalise l'avance, effectue le CAS puis persiste son point de reprise."""
     if evenement_arret is not None and evenement_arret.is_set():
         raise BailPerdu(
             f"Bail perdu avant avance de branche pour {commande_id}",
@@ -422,16 +509,160 @@ def _avancer_et_sauvegarder_sous_verrou(
                 f"État modifié pendant la fabrication de {commande_id} ({cmd['etat']!r})",
                 details={"commande_id": commande_id, "etat_actuel": cmd["etat"]},
             )
+        # Préparer et valider une première fois pour connaître exactement la nouvelle tête et
+        # l'état à journaliser avant le CAS. L'appel d'avance répète les validations et reçoit
+        # le SHA épinglé, jamais une ref d'agent susceptible de bouger entre-temps.
+        if nouvelle_ref is None:
+            nouveau_sha_prepare = ancien_sha_attendu
+            fichiers_prepares: tuple[str, ...] = ()
+        else:
+            nouveau_sha_prepare = resoudre_ref(depot.chemin, nouvelle_ref)
+            verifier_descendance(depot.chemin, ancien_sha_attendu, nouveau_sha_prepare)
+            modifies, liens = fichiers_modifies_et_modes(
+                depot.chemin, ancien_sha_attendu, nouveau_sha_prepare
+            )
+            verifier_fichiers_autorises(
+                modifies,
+                fichiers_autorises,
+                liens_symboliques=liens,
+            )
+            fichiers_prepares = tuple(modifies)
+
+        etat_maj_prepare = mutateur_etat(fichiers_prepares, nouveau_sha_prepare)
+        chemin_intention = chemin_etat_passe.with_name("intention_avance.json")
+        ecrire_json_atomique(
+            chemin_intention,
+            {
+                "schema_version": SCHEMA_INTENTION_AVANCE_VERSION,
+                "commande_id": commande_id,
+                "branche": nom_branche_commande(commande_id),
+                "ancien_sha_attendu": ancien_sha_attendu,
+                "nouveau_sha_attendu": nouveau_sha_prepare,
+                "etat_passe_apres": etat_maj_prepare,
+            },
+        )
+
         avance = avancer_branche_commande(
             depot.chemin,
             commande_id,
             ancien_sha_attendu=ancien_sha_attendu,
-            nouvelle_ref=nouvelle_ref,
+            nouvelle_ref=nouveau_sha_prepare if nouvelle_ref is not None else None,
             fichiers_autorises=fichiers_autorises,
         )
-        etat_maj = mutateur_etat(avance.fichiers_modifies, avance.nouveau_sha)
-        ecrire_json_atomique(chemin_etat_passe, etat_maj)
-        return avance.nouveau_sha, avance.fichiers_modifies, etat_maj
+        ecrire_json_atomique(chemin_etat_passe, etat_maj_prepare)
+        _supprimer_intention_avance(chemin_intention)
+        return avance.nouveau_sha, avance.fichiers_modifies, etat_maj_prepare
+
+
+def _supprimer_intention_avance(chemin: Path) -> None:
+    """Supprime durablement une intention achevée."""
+    chemin.unlink(missing_ok=True)
+    try:
+        fd = os.open(chemin.parent, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _recuperer_intention_avance_sous_verrou(
+    *,
+    dossier_commande: Path,
+    depot: DepotDeclare,
+    commande_id: str,
+    chemin_etat_passe: Path,
+    etat_passe: dict[str, Any],
+    jeton_bail: str | None,
+    revision_attendue: int,
+) -> dict[str, Any]:
+    """Achève le checkpoint si le CAS journalisé a précédé un crash du processus."""
+    chemin_intention = chemin_etat_passe.with_name("intention_avance.json")
+    if not chemin_intention.is_file():
+        return etat_passe
+
+    with verrou_commande(dossier_commande):
+        if jeton_bail is not None:
+            _verifier_bail_verrouille(dossier_commande, commande_id, jeton_bail)
+        cmd = _lire_commande_sans_verrou(dossier_commande, commande_id)
+        if int(cmd["revision"]) != revision_attendue:
+            raise RevisionPerimee(
+                f"Révision périmée pour {commande_id} : attendue {revision_attendue}, actuelle {cmd['revision']}",
+                details={"commande_id": commande_id},
+            )
+        if cmd["etat"] != Etat.EN_FABRICATION.value:
+            raise BailPerdu(
+                f"État modifié pendant la reprise de {commande_id} ({cmd['etat']!r})",
+                details={"commande_id": commande_id, "etat_actuel": cmd["etat"]},
+            )
+        try:
+            intention = json.loads(chemin_intention.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ErreurBranche(
+                f"Journal d'intention illisible pour {commande_id} : {exc}",
+                code="BRANCHE_COURSE",
+                details={"intention": str(chemin_intention)},
+            ) from exc
+
+        ancien = intention.get("ancien_sha_attendu") if isinstance(intention, dict) else None
+        nouveau = intention.get("nouveau_sha_attendu") if isinstance(intention, dict) else None
+        etat_apres = intention.get("etat_passe_apres") if isinstance(intention, dict) else None
+        checkpoint_avant = etat_passe.get("head_sha") == ancien
+        checkpoint_apres = etat_passe == etat_apres
+        valide = (
+            isinstance(intention, dict)
+            and intention.get("schema_version") == SCHEMA_INTENTION_AVANCE_VERSION
+            and intention.get("commande_id") == commande_id
+            and intention.get("branche") == nom_branche_commande(commande_id)
+            and isinstance(ancien, str)
+            and isinstance(nouveau, str)
+            and isinstance(etat_apres, dict)
+            and etat_apres.get("branche") == etat_passe.get("branche")
+            and etat_apres.get("head_sha") == nouveau
+            and (checkpoint_avant or checkpoint_apres)
+        )
+        if not valide:
+            raise ErreurBranche(
+                f"Journal d'intention incohérent pour {commande_id}",
+                code="BRANCHE_COURSE",
+                details={"intention": str(chemin_intention)},
+            )
+
+        sha_actuel = resoudre_ref(depot.chemin, ref_branche_commande(commande_id))
+        if checkpoint_apres:
+            if sha_actuel != nouveau:
+                raise ErreurBranche(
+                    f"Course détectée sur {nom_branche_commande(commande_id)} après checkpoint : "
+                    f"attendu {nouveau[:12]}, actuel {sha_actuel[:12]}",
+                    code="BRANCHE_COURSE",
+                    details={
+                        "branche": nom_branche_commande(commande_id),
+                        "nouveau_sha_attendu": nouveau,
+                        "sha_actuel": sha_actuel,
+                    },
+                )
+            _supprimer_intention_avance(chemin_intention)
+            return etat_passe
+        if sha_actuel == nouveau:
+            ecrire_json_atomique(chemin_etat_passe, etat_apres)
+            _supprimer_intention_avance(chemin_intention)
+            return etat_apres
+        if sha_actuel == ancien:
+            # L'intention a été durablement écrite mais le CAS n'a pas eu lieu : la tâche sera rejouée.
+            _supprimer_intention_avance(chemin_intention)
+            return etat_passe
+        raise ErreurBranche(
+            f"Course détectée sur {nom_branche_commande(commande_id)} pendant la reprise : "
+            f"attendu {ancien[:12]} ou {nouveau[:12]}, actuel {sha_actuel[:12]}",
+            code="BRANCHE_COURSE",
+            details={
+                "branche": nom_branche_commande(commande_id),
+                "ancien_sha_attendu": ancien,
+                "nouveau_sha_attendu": nouveau,
+                "sha_actuel": sha_actuel,
+            },
+        )
 
 
 def _creer_branche_sous_verrou(
@@ -528,7 +759,13 @@ def _executer_une_delegation(
             code="RAPPORT_INTROUVABLE",
             details={"code_retour": code_retour, "extrait": extrait},
         )
-    resultat = lire_resultat_delegation(chemin_rapport)
+    resultat = lire_resultat_delegation(
+        chemin_rapport,
+        agent_attendu=agent,
+        mode_attendu="relecture" if lecture else "developpement",
+        chantier_attendu=nom_chantier_delegation(commande_id),
+        titre_attendu=titre,
+    )
     if code_retour != 0 and resultat.get("ok") is True:
         resultat = dict(resultat, ok=False, raison=resultat.get("raison") or f"code de retour {code_retour}")
     return resultat, chemin_rapport, duree_wall
@@ -709,6 +946,27 @@ def executer_fabrication(
         )
     else:
         branche = str(etat_passe["branche"])
+        try:
+            etat_passe = _recuperer_intention_avance_sous_verrou(
+                dossier_commande=dossier,
+                depot=depot,
+                commande_id=commande_id,
+                chemin_etat_passe=chemin_etat_passe,
+                etat_passe=etat_passe,
+                jeton_bail=jeton_bail,
+                revision_attendue=revision_attendue,
+            )
+        except ErreurBranche as exc:
+            return ResultatFabrication(
+                statut="echec",
+                numero_passe=num_passe,
+                branche=branche,
+                base_sha=etat_passe.get("base_sha"),
+                head_sha=etat_passe.get("head_sha"),
+                motif=exc.message,
+                code_erreur=exc.code,
+                etat_passe=etat_passe,
+            )
         if duree_plan_s > 0:
             etat_passe.setdefault("durees_etapes_s", {})["plan"] = round(
                 float(etat_passe["durees_etapes_s"].get("plan", 0.0)) + duree_plan_s, 3

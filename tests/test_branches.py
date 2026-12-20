@@ -55,7 +55,9 @@ def _creer_branche_agent(
     modifications: dict[str, str],
     *,
     supprimer: list[str] = (),
+    renommer: tuple[str, str] | None = None,
     symlink: tuple[str, str] | None = None,
+    sous_module: str | None = None,
 ) -> str:
     """Crée un commit sur `nom_branche` depuis `depuis_ref` dans un worktree temporaire (sans toucher main)."""
     wt = depot.parent / f"wt-{nom_branche.replace('/', '-')}"
@@ -67,12 +69,21 @@ def _creer_branche_agent(
             cible.write_text(contenu, encoding="utf-8")
         for rel in supprimer:
             (wt / rel).unlink()
+        if renommer is not None:
+            ancien, nouveau = renommer
+            cible = wt / nouveau
+            cible.parent.mkdir(parents=True, exist_ok=True)
+            (wt / ancien).rename(cible)
         if symlink is not None:
             lien_rel, cible_lien = symlink
             lien = wt / lien_rel
             lien.parent.mkdir(parents=True, exist_ok=True)
             os.symlink(cible_lien, lien)
         _git(wt, "add", "-A")
+        if sous_module is not None:
+            # Un gitlink (mode 160000) suffit à simuler un sous-module sans réseau ni dépôt externe.
+            sha_gitlink = _git(wt, "rev-parse", "HEAD")
+            _git(wt, "update-index", "--add", "--cacheinfo", f"160000,{sha_gitlink},{sous_module}")
         _git(wt, "commit", "-m", f"travail {nom_branche}")
         return _git(wt, "rev-parse", "HEAD")
     finally:
@@ -129,6 +140,24 @@ class TestBranchesCommande:
         # main reste totalement intact
         assert tete_main(depot) == sha_main
 
+    def test_branche_preexistante_doit_pointer_exactement_sur_base_attendue(self, tmp_path: Path) -> None:
+        depot = _creer_depot_git(tmp_path)
+        sha_main = tete_main(depot)
+        sha_intrus = _creer_branche_agent(
+            depot,
+            sha_main,
+            "ia/antigravity/intrus",
+            {"src/app.py": "x = 999\n"},
+        )
+        _git(depot, "update-ref", "refs/heads/atelier/cmd-preexistante", sha_intrus)
+
+        with pytest.raises(ErreurBranche) as exc:
+            creer_branche_commande(depot, "cmd-preexistante", base_sha=sha_main)
+
+        assert exc.value.code == "BRANCHE_COURSE"
+        assert resoudre_ref(depot, "refs/heads/atelier/cmd-preexistante") == sha_intrus
+        assert tete_main(depot) == sha_main
+
     def test_delegation_hors_fichiers_autorises_echoue_sans_avancer(self, tmp_path: Path) -> None:
         depot = _creer_depot_git(tmp_path)
         _, sha0 = creer_branche_commande(depot, "cmd-2")
@@ -173,6 +202,41 @@ class TestBranchesCommande:
             )
         assert exc.value.code == "LIEN_SYMBOLIQUE_INTERDIT"
         assert resoudre_ref(depot, "refs/heads/atelier/cmd-sym") == sha0
+
+    @pytest.mark.parametrize(
+        ("commande_id", "kwargs", "chemin_interdit", "code_attendu"),
+        [
+            ("cmd-rename", {"renommer": ("secrets.txt", "src/secret.py")}, "secrets.txt", "FICHIERS_HORS_PERIMETRE"),
+            ("cmd-delete", {"supprimer": ["secrets.txt"]}, "secrets.txt", "FICHIERS_HORS_PERIMETRE"),
+            ("cmd-symlink-hors", {"symlink": ("hors/lien", "/etc/passwd")}, "hors/lien", "LIEN_SYMBOLIQUE_INTERDIT"),
+            ("cmd-submodule", {"sous_module": "vendor/externe"}, "vendor/externe", "FICHIERS_HORS_PERIMETRE"),
+        ],
+    )
+    def test_operation_git_hors_fichiers_autorises_refusee_sans_avancer(
+        self,
+        tmp_path: Path,
+        commande_id: str,
+        kwargs: dict[str, object],
+        chemin_interdit: str,
+        code_attendu: str,
+    ) -> None:
+        depot = _creer_depot_git(tmp_path)
+        _, sha0 = creer_branche_commande(depot, commande_id)
+        branche_agent = f"ia/antigravity/{commande_id}"
+        _creer_branche_agent(depot, sha0, branche_agent, {}, **kwargs)
+
+        with pytest.raises(ErreurBranche) as exc:
+            avancer_branche_commande(
+                depot,
+                commande_id,
+                ancien_sha_attendu=sha0,
+                nouvelle_ref=branche_agent,
+                fichiers_autorises=["src/**"],
+            )
+
+        assert exc.value.code == code_attendu
+        assert chemin_interdit in str(exc.value.details)
+        assert resoudre_ref(depot, f"refs/heads/atelier/{commande_id}") == sha0
 
     def test_branche_divergente_refusee_sans_avancer(self, tmp_path: Path) -> None:
         depot = _creer_depot_git(tmp_path)
