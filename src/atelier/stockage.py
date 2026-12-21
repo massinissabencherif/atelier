@@ -473,6 +473,7 @@ def creer_commande(
     base_sha: str | None = None,
     idee_id: str | None = None,
     cle_idempotence: str | None = None,
+    champs_extra: dict[str, Any] | None = None,
     bail_demarrage_jeton: str | None = None,
     delai_grace_s: int = DELAI_GRACE_DEMARRAGE_S,
 ) -> dict[str, Any]:
@@ -561,6 +562,10 @@ def creer_commande(
                 }
             ],
         }
+        if champs_extra:
+            for k, v in champs_extra.items():
+                if k not in commande:
+                    commande[k] = v
         evenement: dict[str, Any] = {
             "type": "creation",
             "commande_id": commande_id,
@@ -616,6 +621,7 @@ def creer_commande_idempotente(
     base_sha: str | None = None,
     idee_id: str | None = None,
     cle_idempotence: str | None = None,
+    champs_extra: dict[str, Any] | None = None,
     creer_bail_demarrage: bool = False,
     delai_grace_s: int = DELAI_GRACE_DEMARRAGE_S,
 ) -> tuple[dict[str, Any], bool, str | None]:
@@ -644,6 +650,7 @@ def creer_commande_idempotente(
                     base_sha=base_sha,
                     idee_id=idee_id,
                     cle_idempotence=cle_idempotence,
+                    champs_extra=champs_extra,
                     bail_demarrage_jeton=jeton,
                     delai_grace_s=delai_grace_s,
                 )

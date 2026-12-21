@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from atelier.config import charger_config
-from atelier.erreurs import ErreurAtelier
+from atelier.erreurs import DemandeInvalide, ErreurAtelier
 from atelier.interface import (
     VERSION_API,
     commande as interface_commande,
@@ -22,6 +22,7 @@ from atelier.noyau import (
     attendre_etape,
     classer,
     commander,
+    commander_analyse,
     corriger_spec,
     etat,
     lancer_fabrication,
@@ -148,6 +149,39 @@ def _construire_parseur() -> argparse.ArgumentParser:
     p_cl.add_argument("id", help="Identifiant de la commande")
     p_cl.add_argument("--revision", type=int, default=None)
     p_cl.add_argument("--cle-idempotence", default=None)
+
+    p_ana = sous.add_parser(
+        "analyser",
+        parents=[commun_sous],
+        help="Lancer une analyse croisée en lecture seule",
+    )
+    p_ana.add_argument("--question", required=True, help="Question à analyser")
+    cible_grp = p_ana.add_mutually_exclusive_group(required=True)
+    cible_grp.add_argument("--depot", default=None, help="Nom du dépôt déclaré à analyser")
+    cible_grp.add_argument(
+        "--document", default=None, help="Chemin relatif d'un document dans le hub"
+    )
+    p_ana.add_argument(
+        "--chemin",
+        dest="chemins",
+        action="append",
+        default=None,
+        help="Chemin relatif dans le dépôt (répétable, réservé à --depot)",
+    )
+    p_ana.add_argument(
+        "--agent",
+        dest="agents",
+        action="append",
+        default=None,
+        help="Agent d'analyse retenu (codex ou antigravity, répétable)",
+    )
+    p_ana.add_argument("--conversation-id", default=None, help="Identifiant de conversation")
+    p_ana.add_argument("--cle-idempotence", default=None, help="Clé d'idempotence facultative")
+    p_ana.add_argument(
+        "--attendre",
+        action="store_true",
+        help="Attendre la fin de l'analyse avant de rendre la main",
+    )
 
     return parseur
 
@@ -334,6 +368,25 @@ def main(argv: list[str] | None = None) -> int:
                 revision=args.revision,
                 cle_idempotence=args.cle_idempotence,
             )
+        elif sc == "analyser":
+            if args.document is not None:
+                if args.chemins:
+                    raise DemandeInvalide(
+                        "L'option --chemin est réservée à --depot (incompatible avec --document)"
+                    )
+                cible_ana: dict[str, Any] = {"document": args.document}
+            else:
+                cible_ana = {"depot": args.depot, "chemins": list(args.chemins or [])}
+            resultat = commander_analyse(
+                args.question,
+                cible_ana,
+                agents=args.agents,
+                conversation_id=args.conversation_id,
+                config=cfg,
+                cle_idempotence=args.cle_idempotence,
+            )
+            if args.attendre:
+                resultat = attendre_etape(resultat["id"], config=cfg)
         else:
             parseur.error(f"Sous-commande inconnue : {sc}")
             return 2

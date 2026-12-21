@@ -44,7 +44,8 @@ if argv[: len(attendu_prefixe)] != attendu_prefixe:
     )
     sys.exit(99)
 
-if len(argv) != len(attendu_prefixe) + 1 + 4 + 2:
+n_dirs = len(config_faux["add_dirs"])
+if len(argv) != len(attendu_prefixe) + 1 + (1 + n_dirs) + 2:
     print(f"OPTIONS_INVALIDES longueur: recu={{argv!r}}", file=sys.stderr)
     sys.exit(99)
 
@@ -60,18 +61,18 @@ if reste[0] != "--add-dir":
     print(f"OPTIONS_INVALIDES --add-dir manquant: {{reste!r}}", file=sys.stderr)
     sys.exit(99)
 
-dirs_recus = [str(Path(d).resolve()) for d in reste[1:4]]
+dirs_recus = [str(Path(d).resolve()) for d in reste[1 : 1 + n_dirs]]
 dirs_attendus = [str(Path(d).resolve()) for d in config_faux["add_dirs"]]
 if dirs_recus != dirs_attendus:
     print(f"OPTIONS_INVALIDES add-dir: recu={{dirs_recus!r}} attendu={{dirs_attendus!r}}", file=sys.stderr)
     sys.exit(99)
 
-if reste[4] != "--settings":
+if reste[1 + n_dirs] != "--settings":
     print(f"OPTIONS_INVALIDES --settings manquant: {{reste!r}}", file=sys.stderr)
     sys.exit(99)
 
 try:
-    settings = json.loads(reste[5])
+    settings = json.loads(reste[2 + n_dirs])
 except json.JSONDecodeError as exc:
     print(f"OPTIONS_INVALIDES settings illisible: {{exc}}", file=sys.stderr)
     sys.exit(99)
@@ -100,6 +101,10 @@ elif "taches" in props:
     role = "plan"
 elif "verdict_architecte" in props:
     role = "livraison"
+elif props == {{"consigne"}}:
+    role = "consigne_analyse"
+elif "constats" in props and "desaccords" in props:
+    role = "rapport_analyse"
 else:
     role = "inconnu"
 

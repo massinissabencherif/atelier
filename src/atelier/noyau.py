@@ -26,6 +26,14 @@ from atelier.acceptation import (
     executer_integration,
     reessayer_push,
 )
+from atelier.analyse import (
+    executer_collecte_analyse,
+    executer_consolidation_analyse,
+    titre_depuis_question,
+    valider_agents_analyse,
+    valider_cible_analyse,
+    valider_question_analyse,
+)
 from atelier.architecte import rediger_livraison, rediger_plan, rediger_spec
 from atelier.branches import ref_branche_commande, resoudre_ref, supprimer_branches_etude
 from atelier.config import Config, DepotDeclare, charger_config
@@ -388,12 +396,13 @@ def executer_etape(
     jeton_bail: str | None = None,
     enchainer_spec: bool = True,
     enchainer_verification: bool = True,
+    enchainer_rapport: bool = True,
     evenement_arret: threading.Event | None = None,
     lecteur_quotas: Callable[[], dict[str, Any]] | None = None,
     lanceur_enclume: Callable[..., Any] | None = None,
     lanceur_banc: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Exécute de façon synchrone une étape longue (`spec_en_cours`, `plan_en_cours`, `en_fabrication`, `verification`)."""
+    """Exécute de façon synchrone une étape longue (`spec_en_cours`, `plan_en_cours`, `en_fabrication`, `verification`, `analyse_en_cours`, `rapport_en_cours`)."""
     if evenement_arret is not None and evenement_arret.is_set():
         raise BailPerdu(
             f"Bail perdu avant l'exécution de {etape.value} pour {commande_id}",
@@ -404,6 +413,161 @@ def executer_etape(
     cmd = lire_commande(config.dossier_commandes, commande_id)
     if int(cmd["revision"]) != revision_attendue or cmd["etat"] != etape.value:
         return cmd
+
+    if etape == Etat.ANALYSE_EN_COURS:
+        try:
+            cible_valide, depot_analyse = valider_cible_analyse(cmd.get("cible"), config)
+            res_collecte = executer_collecte_analyse(
+                config=config,
+                commande_id=commande_id,
+                commande=cmd,
+                depot=depot_analyse,
+                cible=cible_valide,
+                revision_attendue=revision_attendue,
+                jeton_bail=jeton_bail,
+                evenement_arret=evenement_arret,
+                lecteur_quotas=lecteur_quotas,
+            )
+        except BailPerdu:
+            raise
+        except Exception as exc:
+            if _finaliser_annulation_si_demandee(config, commande_id, jeton_bail=jeton_bail):
+                return lire_commande(config.dossier_commandes, commande_id)
+            return _passer_en_echec(
+                config, commande_id, etape, revision_attendue, exc, jeton_bail=jeton_bail
+            )
+
+        if evenement_arret is not None and evenement_arret.is_set():
+            raise BailPerdu(
+                f"Bail perdu en fin de collecte d'analyse pour {commande_id}",
+                details={"commande_id": commande_id},
+            )
+        if _finaliser_annulation_si_demandee(config, commande_id, jeton_bail=jeton_bail):
+            return lire_commande(config.dossier_commandes, commande_id)
+
+        if res_collecte.statut != "pret_rapport" or res_collecte.collecte is None:
+            err = ErreurAtelier(
+                res_collecte.motif or "Échec de l'analyse croisée",
+                code=res_collecte.code_erreur or "ANALYSE_ECHEC",
+            )
+            return _passer_en_echec(
+                config, commande_id, etape, revision_attendue, err, jeton_bail=jeton_bail
+            )
+
+        collecte = res_collecte.collecte
+        cmd_rapport, _deja = transitionner(
+            config.dossier_commandes,
+            commande_id,
+            Etat.RAPPORT_EN_COURS,
+            revision_attendue=revision_attendue,
+            action="collecte_analyse_terminee",
+            mises_a_jour={
+                "etape_echec": None,
+                "motif_echec": None,
+                "etape_interrompue": None,
+            },
+            details_journal={
+                "agents_presents": list(collecte.get("agents_presents", [])),
+                "agents_absents": [a["agent"] for a in collecte.get("agents_absents", [])],
+            },
+            details_archives={
+                "agents_presents": list(collecte.get("agents_presents", [])),
+                "agents_absents": [a["agent"] for a in collecte.get("agents_absents", [])],
+            },
+            jeton_bail=jeton_bail,
+            etat_attendu=Etat.ANALYSE_EN_COURS,
+            fichiers_resultat={dossier / "analyse" / "collecte.json": collecte},
+            renouveler_bail_duree_s=config.bail_duree_s if jeton_bail else None,
+        )
+        reconcilier_commande(config, commande_id)
+        if enchainer_rapport:
+            return executer_etape(
+                config,
+                commande_id,
+                Etat.RAPPORT_EN_COURS,
+                revision_attendue=int(cmd_rapport["revision"]),
+                jeton_bail=jeton_bail,
+                evenement_arret=evenement_arret,
+                lecteur_quotas=lecteur_quotas,
+            )
+        return cmd_rapport
+
+    if etape == Etat.RAPPORT_EN_COURS:
+        nature_cmd = str(cmd.get("nature") or NATURE_DEFAUT.value)
+        if nature_cmd != Nature.ANALYSE.value:
+            raise NonImplemente(
+                f"La rédaction de rapport pour la nature {nature_cmd!r} n'est pas encore implémentée",
+                details={"etape": etape.value, "nature": nature_cmd},
+            )
+        chemin_collecte = dossier / "analyse" / "collecte.json"
+        if not chemin_collecte.is_file():
+            return _passer_en_echec(
+                config,
+                commande_id,
+                etape,
+                revision_attendue,
+                ErreurAtelier(
+                    f"Collecte d'analyse introuvable pour {commande_id}",
+                    code="COLLECTE_ANALYSE_ABSENTE",
+                ),
+                jeton_bail=jeton_bail,
+            )
+        try:
+            cible_valide, depot_analyse = valider_cible_analyse(cmd.get("cible"), config)
+            collecte = json.loads(chemin_collecte.read_text(encoding="utf-8"))
+            rapport_json, rapport_md = executer_consolidation_analyse(
+                config=config,
+                commande_id=commande_id,
+                commande=cmd,
+                depot=depot_analyse,
+                cible=cible_valide,
+                collecte=collecte,
+                evenement_arret=evenement_arret,
+            )
+        except BailPerdu:
+            raise
+        except Exception as exc:
+            return _passer_en_echec(
+                config, commande_id, etape, revision_attendue, exc, jeton_bail=jeton_bail
+            )
+
+        if evenement_arret is not None and evenement_arret.is_set():
+            raise BailPerdu(
+                f"Bail perdu avant l'écriture du rapport pour {commande_id}",
+                details={"commande_id": commande_id},
+            )
+
+        cmd_pret, _deja = transitionner(
+            config.dossier_commandes,
+            commande_id,
+            Etat.RAPPORT_PRET,
+            revision_attendue=revision_attendue,
+            action="rapport_analyse_rendu",
+            mises_a_jour={
+                "etape_echec": None,
+                "motif_echec": None,
+                "etape_interrompue": None,
+            },
+            details_journal={
+                "agents_presents": list(rapport_json["agents_presents"]),
+                "agents_absents": [a["agent"] for a in rapport_json["agents_absents"]],
+                "nb_constats": len(rapport_json["constats"]),
+            },
+            details_archives={
+                "nature": Nature.ANALYSE.value,
+                "agents_presents": list(rapport_json["agents_presents"]),
+                "agents_absents": [a["agent"] for a in rapport_json["agents_absents"]],
+                "nb_constats": len(rapport_json["constats"]),
+            },
+            jeton_bail=jeton_bail,
+            etat_attendu=Etat.RAPPORT_EN_COURS,
+            fichiers_resultat={
+                dossier / "rapport.json": rapport_json,
+                dossier / "rapport.md": rapport_md,
+            },
+        )
+        reconcilier_commande(config, commande_id)
+        return cmd_pret
 
     depot = config.depots.get(cmd["depot"])
     if depot is None:
@@ -944,6 +1108,73 @@ def commander(
             cfg,
             str(cmd["id"]),
             etat_initial,
+            revision=int(cmd["revision"]),
+            jeton=jeton_bail,
+        )
+    return cmd
+
+
+def commander_analyse(
+    question: str,
+    cible: dict[str, Any],
+    *,
+    agents: list[str] | None = None,
+    conversation_id: str | None = None,
+    config: Config | None = None,
+    cle_idempotence: str | None = None,
+    lancer_travailleur: bool = True,
+) -> dict[str, Any]:
+    """Crée une commande d'analyse croisée et lance le travailleur détaché."""
+    cfg = config or charger_config()
+    question_nette = valider_question_analyse(question)
+    cible_valide, depot_obj = valider_cible_analyse(cible, cfg)
+    agents_valides = valider_agents_analyse(agents)
+
+    depot_nom = depot_obj.nom if depot_obj is not None else "hub"
+    base_sha = _base_sha_depot(depot_obj) if depot_obj is not None else None
+    titre = titre_depuis_question(question_nette)
+
+    if depot_obj is not None:
+        chemins = cible_valide.get("chemins") or []
+        cible_txt = f"Dépôt `{depot_obj.nom}`" + (
+            f" ({', '.join(f'`{c}`' for c in chemins)})" if chemins else ""
+        )
+    else:
+        cible_txt = f"Document `{cible_valide['document']}`"
+
+    demande_md = (
+        f"# Analyse croisée : {titre}\n\n"
+        f"{question_nette}\n\n"
+        f"- Cible : {cible_txt}\n"
+        f"- Agents : {', '.join(agents_valides)}\n"
+    )
+
+    cmd, deja_existante, jeton_bail = creer_commande_idempotente(
+        cfg.dossier_commandes,
+        generer_id=lambda: _generer_id(f"analyse-{titre}"),
+        depot=depot_nom,
+        titre=titre,
+        demande_markdown=demande_md,
+        voie="normale",
+        etat_initial=Etat.ANALYSE_EN_COURS,
+        nature=Nature.ANALYSE,
+        conversation_id=conversation_id,
+        base_sha=base_sha,
+        cle_idempotence=cle_idempotence,
+        champs_extra={
+            "question": question_nette,
+            "cible": cible_valide,
+            "agents": agents_valides,
+        },
+        creer_bail_demarrage=lancer_travailleur,
+        delai_grace_s=cfg.bail_grace_demarrage_s,
+    )
+    reconcilier_commande(cfg, str(cmd["id"]))
+    if not deja_existante and lancer_travailleur:
+        _lancer_etape_detachee(
+            cfg,
+            str(cmd["id"]),
+            Etat.ANALYSE_EN_COURS,
             revision=int(cmd["revision"]),
             jeton=jeton_bail,
         )

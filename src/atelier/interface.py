@@ -230,6 +230,9 @@ def _construire_detail_commande(config: Config, cmd: dict[str, Any]) -> dict[str
         depot = config.depots.get(str(cmd["depot"]))
         mesures = calculer_mesures_commande(cmd, dossier, depot=depot)
 
+    rapport_json = _lire_json_si_present(dossier / "rapport.json")
+    rapport_md = _lire_texte_si_present(dossier / "rapport.md")
+
     journal = lire_journal(dossier)
     resume = resumer_commande(cmd)
     return {
@@ -240,6 +243,8 @@ def _construire_detail_commande(config: Config, cmd: dict[str, Any]) -> dict[str
         "plan": plan,
         "passes": passes,
         "livraison": livraison,
+        "rapport_json": rapport_json,
+        "rapport_markdown": rapport_md,
         "mesures": mesures,
         "journal": journal,
     }
@@ -275,6 +280,27 @@ def commande(cfg: Config | Path | str | None, commande_id: str) -> dict[str, Any
         cmd = noyau.etat(commande_id, config=config)
         assert isinstance(cmd, dict)
         return _construire_detail_commande(config, cmd)
+
+    return _executer_api(_run)
+
+
+def rapport(cfg: Config | Path | str | None, commande_id: str) -> dict[str, Any]:
+    """Renvoie le rapport d'une commande (`donnees`: `{"markdown": str, "json": dict}`)."""
+
+    def _run() -> dict[str, Any]:
+        config = _resoudre_config(cfg)
+        cmd = noyau.etat(commande_id, config=config)
+        assert isinstance(cmd, dict)
+        dossier = dossier_de_commande(config.dossier_commandes, str(cmd["id"]))
+        md = _lire_texte_si_present(dossier / "rapport.md")
+        donnees_json = _lire_json_si_present(dossier / "rapport.json")
+        if md is None or donnees_json is None:
+            raise ErreurAtelier(
+                f"Rapport indisponible pour la commande {commande_id}",
+                code="RAPPORT_INDISPONIBLE",
+                details={"commande_id": commande_id, "etat": cmd["etat"]},
+            )
+        return {"markdown": md, "json": donnees_json}
 
     return _executer_api(_run)
 
@@ -325,6 +351,33 @@ def commander(
             texte=texte,
             idee=idee,
             rapide=rapide,
+            conversation_id=conversation_id,
+            config=config,
+            cle_idempotence=cle_idempotence,
+            lancer_travailleur=lancer_travailleur,
+        )
+
+    return _executer_api(_run)
+
+
+def commander_analyse(
+    cfg: Config | Path | str | None,
+    question: str,
+    cible: dict[str, Any],
+    *,
+    agents: list[str] | None = None,
+    conversation_id: str | None = None,
+    cle_idempotence: str | None = None,
+    lancer_travailleur: bool = True,
+) -> dict[str, Any]:
+    """Crée une commande d'analyse croisée."""
+
+    def _run() -> dict[str, Any]:
+        config = _resoudre_config(cfg)
+        return noyau.commander_analyse(
+            question,
+            cible,
+            agents=agents,
             conversation_id=conversation_id,
             config=config,
             cle_idempotence=cle_idempotence,
