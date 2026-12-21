@@ -130,6 +130,19 @@ def supprimer_branches_etude(depot: Path, commande_id: str) -> list[str]:
                 },
             )
         supprimees.append(ref.removeprefix("refs/heads/"))
+
+    restantes = lister_branches_etude(depot, commande_id)
+    if restantes:
+        raise ErreurBranche(
+            f"Des branches locales d'étude subsistent après suppression pour {commande_id} : "
+            f"{', '.join(restantes)}",
+            code="NETTOYAGE_INCOMPLET",
+            details={
+                "depot": str(depot),
+                "commande_id": commande_id,
+                "branches_restantes": restantes,
+            },
+        )
     return supprimees
 
 

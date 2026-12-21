@@ -10,6 +10,7 @@ from atelier.config import (
 )
 from atelier.erreurs import (
     BailPerdu,
+    CommandeCorrompue,
     CommandeIntrouvable,
     ConfigurationInvalide,
     DemandeInvalide,
@@ -58,6 +59,7 @@ from atelier.noyau import (
 
 __all__ = [
     "BailPerdu",
+    "CommandeCorrompue",
     "CommandeIntrouvable",
     "Config",
     "ConfigurationInvalide",

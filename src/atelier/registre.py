@@ -12,6 +12,7 @@ from atelier.stockage import empreinte_fichier
 TYPE_COMMANDE_SUPPORTE: bool = "commande" in TYPES_ENTREE
 
 _DOCUMENTS_RACINE: tuple[str, ...] = (
+    "identite.json",
     "commande.json",
     "demande.md",
     "spec.md",

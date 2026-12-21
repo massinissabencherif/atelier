@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 
 from atelier.erreurs import (
     BailPerdu,
+    CommandeCorrompue,
     CommandeIntrouvable,
     DemandeInvalide,
     ErreurStockage,
@@ -38,8 +39,10 @@ from atelier.etats import (
 _CONVERSATION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 
 SCHEMA_COMMANDE_VERSION = 1
+SCHEMA_IDENTITE_VERSION = 1
 SCHEMA_BAIL_VERSION = 1
 SCHEMA_OUTBOX_VERSION = 1
+FICHIER_IDENTITE = "identite.json"
 DELAI_GRACE_DEMARRAGE_S = 30
 BAIL_STATUT_DEMARRAGE = "demarrage"
 BAIL_STATUT_ACTIF = "actif"
@@ -317,6 +320,7 @@ def reconcilier_outbox_commande(
         if not chemin_cmd.is_file():
             for chemin in fichiers:
                 chemin.unlink(missing_ok=True)
+            (dossier / FICHIER_IDENTITE).unlink(missing_ok=True)
             return 0
 
         cmd = _lire_commande_sans_verrou(dossier, dossier.name)
@@ -381,6 +385,215 @@ def dossier_de_commande(dossier_commandes: Path, commande_id: str) -> Path:
     return Path(dossier_commandes) / commande_id
 
 
+def _valider_nature_stockee(valeur: Any, *, commande_id: str, source: str) -> str:
+    if not isinstance(valeur, str):
+        raise CommandeCorrompue(
+            f"Nature invalide dans {source} pour {commande_id} : {valeur!r}",
+            details={"commande_id": commande_id, "source": source, "nature": valeur},
+        )
+    try:
+        return Nature(valeur).value
+    except ValueError as exc:
+        raise CommandeCorrompue(
+            f"Nature inconnue dans {source} pour {commande_id} : {valeur!r}",
+            details={"commande_id": commande_id, "source": source, "nature": valeur},
+        ) from exc
+
+
+def _valider_conversation_id_stocke(valeur: Any, *, commande_id: str, source: str) -> str | None:
+    if valeur is None:
+        return None
+    if not isinstance(valeur, str) or not _CONVERSATION_ID_RE.fullmatch(valeur):
+        raise CommandeCorrompue(
+            f"Identifiant de conversation invalide dans {source} pour {commande_id} : {valeur!r}",
+            details={"commande_id": commande_id, "source": source, "conversation_id": valeur},
+        )
+    return valeur
+
+
+def _lire_identite_immuable(dossier: Path, commande_id: str) -> tuple[str, str | None] | None:
+    chemin = dossier / FICHIER_IDENTITE
+    if not chemin.is_file():
+        return None
+    try:
+        donnees = json.loads(chemin.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise CommandeCorrompue(
+            f"Impossible de lire {FICHIER_IDENTITE} pour {commande_id} : {exc}",
+            details={"commande_id": commande_id, "source": FICHIER_IDENTITE},
+        ) from exc
+    if not isinstance(donnees, dict):
+        raise CommandeCorrompue(
+            f"{FICHIER_IDENTITE} corrompu pour {commande_id}",
+            details={"commande_id": commande_id, "source": FICHIER_IDENTITE},
+        )
+    if donnees.get("commande_id") != commande_id:
+        raise CommandeCorrompue(
+            f"Identifiant incohérent dans {FICHIER_IDENTITE} pour {commande_id} : {donnees.get('commande_id')!r}",
+            details={
+                "commande_id": commande_id,
+                "source": FICHIER_IDENTITE,
+                "commande_id_identite": donnees.get("commande_id"),
+            },
+        )
+    if "nature" not in donnees:
+        raise CommandeCorrompue(
+            f"Champ 'nature' absent dans {FICHIER_IDENTITE} pour {commande_id}",
+            details={"commande_id": commande_id, "source": FICHIER_IDENTITE},
+        )
+    if "conversation_id" not in donnees:
+        raise CommandeCorrompue(
+            f"Champ 'conversation_id' absent dans {FICHIER_IDENTITE} pour {commande_id}",
+            details={"commande_id": commande_id, "source": FICHIER_IDENTITE},
+        )
+    nature_val = _valider_nature_stockee(
+        donnees["nature"], commande_id=commande_id, source=FICHIER_IDENTITE
+    )
+    conv_val = _valider_conversation_id_stocke(
+        donnees["conversation_id"], commande_id=commande_id, source=FICHIER_IDENTITE
+    )
+    return nature_val, conv_val
+
+
+def _lire_identite_journal_creation(
+    dossier: Path, commande_id: str
+) -> tuple[str, str | None] | None:
+    chemin = dossier / "journal.jsonl"
+    if not chemin.is_file():
+        return None
+    creations: list[dict[str, Any]] = []
+    try:
+        with chemin.open("r", encoding="utf-8") as f:
+            for ligne in f:
+                texte = ligne.strip()
+                if not texte:
+                    continue
+                obj = json.loads(texte)
+                if not isinstance(obj, dict):
+                    raise CommandeCorrompue(
+                        f"Entrée de journal corrompue pour {commande_id}",
+                        details={"commande_id": commande_id, "source": "journal.jsonl"},
+                    )
+                if obj.get("type") == "creation":
+                    creations.append(obj)
+    except CommandeCorrompue:
+        raise
+    except (OSError, json.JSONDecodeError) as exc:
+        raise CommandeCorrompue(
+            f"Impossible de lire journal.jsonl pour {commande_id} : {exc}",
+            details={"commande_id": commande_id, "source": "journal.jsonl"},
+        ) from exc
+
+    if not creations:
+        return None
+    if len(creations) > 1:
+        raise CommandeCorrompue(
+            f"Plusieurs événements 'creation' détectés dans journal.jsonl pour {commande_id}",
+            details={"commande_id": commande_id, "source": "journal.jsonl"},
+        )
+    evt = creations[0]
+    if "commande_id" in evt and evt["commande_id"] != commande_id:
+        raise CommandeCorrompue(
+            f"Identifiant incohérent dans l'événement creation pour {commande_id} : {evt['commande_id']!r}",
+            details={
+                "commande_id": commande_id,
+                "source": "journal.jsonl",
+                "commande_id_journal": evt["commande_id"],
+            },
+        )
+    if "nature" in evt and evt["nature"] is not None:
+        nature_j = _valider_nature_stockee(
+            evt["nature"], commande_id=commande_id, source="journal.jsonl"
+        )
+    else:
+        nature_j = NATURE_DEFAUT.value
+    conv_j = _valider_conversation_id_stocke(
+        evt.get("conversation_id"), commande_id=commande_id, source="journal.jsonl"
+    )
+    return nature_j, conv_j
+
+
+def _verifier_identite_commande(dossier: Path, commande_id: str, donnees: dict[str, Any]) -> None:
+    """Vérifie l'immuabilité de `nature` et `conversation_id` contre l'identité de création."""
+    if "id" in donnees and donnees["id"] != commande_id:
+        raise CommandeCorrompue(
+            f"Identifiant incohérent dans commande.json pour {commande_id} : {donnees['id']!r}",
+            details={"commande_id": commande_id, "id_commande": donnees["id"]},
+        )
+
+    id_fichier = _lire_identite_immuable(dossier, commande_id)
+    id_journal = _lire_identite_journal_creation(dossier, commande_id)
+
+    if id_fichier is not None and id_journal is not None:
+        if id_fichier != id_journal:
+            raise CommandeCorrompue(
+                f"Incohérence d'identité entre {FICHIER_IDENTITE} et journal.jsonl pour {commande_id}",
+                details={
+                    "commande_id": commande_id,
+                    "identite": {"nature": id_fichier[0], "conversation_id": id_fichier[1]},
+                    "journal": {"nature": id_journal[0], "conversation_id": id_journal[1]},
+                },
+            )
+        nature_ref, conv_ref = id_fichier
+        strict_presence = True
+    elif id_fichier is not None:
+        nature_ref, conv_ref = id_fichier
+        strict_presence = True
+    elif id_journal is not None:
+        nature_ref, conv_ref = id_journal
+        strict_presence = False
+    else:
+        # Commande historique sans enregistrement d'identité : `modification` imposée, sans conversation_id
+        nature_ref = NATURE_DEFAUT.value
+        conv_ref = None
+        strict_presence = False
+
+    if "nature" not in donnees or donnees["nature"] is None:
+        if strict_presence:
+            raise CommandeCorrompue(
+                f"Champ 'nature' absent ou nul dans commande.json pour {commande_id}",
+                details={"commande_id": commande_id, "nature_attendue": nature_ref},
+            )
+        nature_cmd = NATURE_DEFAUT.value
+    else:
+        nature_cmd = _valider_nature_stockee(
+            donnees["nature"], commande_id=commande_id, source="commande.json"
+        )
+
+    if nature_cmd != nature_ref:
+        raise CommandeCorrompue(
+            f"Nature incohérente pour {commande_id} : commande.json={nature_cmd!r}, "
+            f"identité de création={nature_ref!r}",
+            details={
+                "commande_id": commande_id,
+                "nature_commande": nature_cmd,
+                "nature_attendue": nature_ref,
+            },
+        )
+
+    if strict_presence and "conversation_id" not in donnees:
+        raise CommandeCorrompue(
+            f"Champ 'conversation_id' absent dans commande.json pour {commande_id}",
+            details={"commande_id": commande_id, "conversation_id_attendu": conv_ref},
+        )
+
+    conv_cmd = _valider_conversation_id_stocke(
+        donnees.get("conversation_id"), commande_id=commande_id, source="commande.json"
+    )
+    if conv_cmd != conv_ref:
+        raise CommandeCorrompue(
+            f"Identifiant de conversation incohérent pour {commande_id} : "
+            f"commande.json={conv_cmd!r}, identité de création={conv_ref!r}",
+            details={
+                "commande_id": commande_id,
+                "conversation_id_commande": conv_cmd,
+                "conversation_id_attendu": conv_ref,
+            },
+        )
+
+    donnees["nature"] = nature_ref
+
+
 def _lire_commande_sans_verrou(dossier: Path, commande_id: str) -> dict[str, Any]:
     chemin = dossier / "commande.json"
     if not chemin.is_file():
@@ -400,8 +613,7 @@ def _lire_commande_sans_verrou(dossier: Path, commande_id: str) -> dict[str, Any
             f"commande.json corrompu pour {commande_id}",
             details={"commande_id": commande_id},
         )
-    if donnees.get("nature") is None:
-        donnees["nature"] = NATURE_DEFAUT.value
+    _verifier_identite_commande(dossier, commande_id, donnees)
     return donnees
 
 
@@ -580,6 +792,13 @@ def creer_commande(
         }
         if conv_id is not None:
             evenement["conversation_id"] = conv_id
+        identite: dict[str, Any] = {
+            "schema_version": SCHEMA_IDENTITE_VERSION,
+            "commande_id": commande_id,
+            "nature": nature_norm.value,
+            "conversation_id": conv_id,
+            "cree_le": maintenant,
+        }
         entree_outbox = _construire_entree_outbox(
             commande,
             evenement_journal=evenement,
@@ -590,7 +809,9 @@ def creer_commande(
         )
         # 1. Outbox durable AVANT la publication de l'état
         _ecrire_outbox_verrouille(dossier, entree_outbox)
-        # 2. Bail de démarrage dans la même section critique que l'état actif
+        # 2. Enregistrement d'identité immuable (écrit une seule fois à la création)
+        ecrire_json_atomique(dossier / FICHIER_IDENTITE, identite)
+        # 3. Bail de démarrage dans la même section critique que l'état actif
         if bail_demarrage_jeton is not None:
             _ecrire_bail_demarrage_verrouille(
                 dossier,
@@ -600,9 +821,9 @@ def creer_commande(
                 delai_grace_s=delai_grace_s,
                 maintenant=moment,
             )
-        # 3. Publication atomique de l'état (point de commit)
+        # 4. Publication atomique de l'état (point de commit)
         ecrire_json_atomique(dossier / "commande.json", commande)
-        # 4. Journal append-only (réconcilié depuis l'outbox en cas de plantage ici)
+        # 5. Journal append-only (réconcilié depuis l'outbox en cas de plantage ici)
         ajouter_journal(dossier, evenement)
         return commande
 
@@ -927,8 +1148,14 @@ def classer_commande(
     cle_idempotence: str | None = None,
     details_journal: dict[str, Any] | None = None,
     details_archives: dict[str, Any] | None = None,
+    avant_classement: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
 ) -> tuple[dict[str, Any], bool]:
-    """Pose `classee: true` sur une commande en état `rapport_pret` (idempotent, sous verrou)."""
+    """Pose `classee: true` sur une commande en état `rapport_pret` (idempotent, sous verrou).
+
+    Vérifie atomiquement l'état, la clé d'idempotence et la révision sous `verrou_commande`
+    avant d'exécuter l'éventuel crochet `avant_classement` (ex. suppression locale des
+    branches d'étude), puis publie l'état classé.
+    """
     dossier = dossier_de_commande(dossier_commandes, commande_id)
     if not dossier.is_dir():
         raise CommandeIntrouvable(
@@ -948,13 +1175,22 @@ def classer_commande(
                 },
             )
 
+        revision_actuelle = int(commande["revision"])
         cles = commande.get("cles_idempotence", {})
-        if cle_idempotence is not None and cle_idempotence in cles:
+        cle_effective = (
+            cle_idempotence
+            if cle_idempotence is not None
+            else (
+                cle_idempotence_action(commande_id, revision_attendue, "classer")
+                if revision_attendue is not None
+                else cle_idempotence_action(commande_id, revision_actuelle, "classer")
+            )
+        )
+        if cle_effective in cles:
             return commande, True
         if bool(commande.get("classee", False)):
             return commande, True
 
-        revision_actuelle = int(commande["revision"])
         if revision_attendue is not None and revision_actuelle != revision_attendue:
             raise RevisionPerimee(
                 f"Révision périmée pour {commande_id} : attendue {revision_attendue}, actuelle {revision_actuelle}",
@@ -966,10 +1202,14 @@ def classer_commande(
                 },
             )
 
+        details_hook: dict[str, Any] | None = None
+        if avant_classement is not None:
+            details_hook = avant_classement(dict(commande))
+
         moment = maintenant_paris()
         maintenant = horodatage_iso(moment)
         nouvelle_revision = revision_actuelle + 1
-        cle = cle_idempotence or cle_idempotence_action(commande_id, revision_actuelle, "classer")
+        cle = cle_effective
 
         commande["classee"] = True
         commande["classee_le"] = maintenant
@@ -984,6 +1224,20 @@ def classer_commande(
         }
         commande["cles_idempotence"] = cles
 
+        details_j: dict[str, Any] = {}
+        if details_hook:
+            details_j.update(details_hook)
+        if details_journal:
+            details_j.update(details_journal)
+
+        details_a: dict[str, Any] = {}
+        if details_hook:
+            details_a.update(details_hook)
+        if details_archives is not None:
+            details_a.update(details_archives)
+        elif details_journal:
+            details_a.update(details_journal)
+
         evenement: dict[str, Any] = {
             "type": "action",
             "commande_id": commande_id,
@@ -994,10 +1248,9 @@ def classer_commande(
             "cle_idempotence": cle,
             "ts": maintenant,
         }
-        if details_journal:
-            evenement["details"] = dict(details_journal)
+        if details_j:
+            evenement["details"] = details_j
 
-        details_arch = details_archives if details_archives is not None else details_journal
         entree_outbox = _construire_entree_outbox(
             commande,
             evenement_journal=evenement,
@@ -1005,7 +1258,7 @@ def classer_commande(
             etat_nouveau=Etat.RAPPORT_PRET.value,
             action="classer",
             cle_idempotence=cle_idempotence,
-            details_archives=details_arch,
+            details_archives=details_a or None,
         )
         _ecrire_outbox_verrouille(dossier, entree_outbox)
         ecrire_json_atomique(dossier / "commande.json", commande)

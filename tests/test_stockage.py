@@ -14,8 +14,10 @@ import pytest
 
 from atelier.erreurs import (
     BailPerdu,
+    CommandeCorrompue,
     CommandeIntrouvable,
     DemandeInvalide,
+    ErreurStockage,
     RevisionPerimee,
     TransitionInterdite,
 )
@@ -301,6 +303,231 @@ class TestCommandeCasEtIdempotence:
                 conversation_id=conv_invalide,
             )
         assert exc.value.code == "DEMANDE_INVALIDE"
+
+    def test_nature_editee_sur_disque_refusee_avant_reessai(
+        self, env_atelier: dict[str, object]
+    ) -> None:
+        """Une modification en `echec` éditée en `analyse` sur disque est refusée avant réessai/reprise/bail/transition."""
+        from atelier import interface, noyau
+
+        cfg = env_atelier["config"]
+        cmd = noyau.commander(
+            "trone",
+            "Modification cible",
+            texte="Ne doit jamais basculer en analyse.",
+            config=cfg,
+            lancer_travailleur=False,
+        )
+        cid = cmd["id"]
+        dossier = cfg.dossier_commandes / cid
+        transitionner(
+            cfg.dossier_commandes,
+            cid,
+            Etat.ECHEC,
+            revision_attendue=1,
+            action="etape_echec",
+            mises_a_jour={"etape_echec": Etat.SPEC_EN_COURS.value, "motif_echec": "erreur test"},
+        )
+
+        # Falsifier `nature` directement dans commande.json sur disque
+        chemin_cmd = dossier / "commande.json"
+        brut = json.loads(chemin_cmd.read_text(encoding="utf-8"))
+        brut["nature"] = Nature.ANALYSE.value
+        ecrire_json_atomique(chemin_cmd, brut)
+
+        # 1. Refusé avant tout réessai (ne bascule pas vers analyse_en_cours)
+        with pytest.raises(CommandeCorrompue) as exc_re:
+            noyau.reessayer(cid, config=cfg, lancer_travailleur=False)
+        assert exc_re.value.code == "COMMANDE_CORROMPUE"
+        assert isinstance(exc_re.value, ErreurStockage)
+
+        # 2. Refusé avant toute transition directe
+        with pytest.raises(CommandeCorrompue) as exc_tr:
+            transitionner(
+                cfg.dossier_commandes,
+                cid,
+                Etat.ANALYSE_EN_COURS,
+                revision_attendue=2,
+                action="forcer",
+            )
+        assert exc_tr.value.code == "COMMANDE_CORROMPUE"
+
+        # 3. Refusé par l'interface (ne divulgue pas la nature falsifiée)
+        rep = interface.commande(cfg, cid)
+        assert rep["ok"] is False
+        assert rep["erreur"]["code"] == "COMMANDE_CORROMPUE"
+
+        # 4. Même si identite.json est supprimé, l'événement creation du journal empêche la bascule
+        (dossier / "identite.json").unlink()
+        with pytest.raises(CommandeCorrompue):
+            noyau.reessayer(cid, config=cfg, lancer_travailleur=False)
+
+        # 5. Vérifier que la commande n'a subi aucune transition sur disque
+        apres = json.loads(chemin_cmd.read_text(encoding="utf-8"))
+        assert apres["etat"] == Etat.ECHEC.value
+        assert apres["revision"] == 2
+
+    def test_nature_editee_refusee_avant_reprise_recuperation_bail_et_historique(
+        self, env_atelier: dict[str, object]
+    ) -> None:
+        """Refuse aussi la falsification avant reprise, récupération de bail et sur commande historique."""
+        from atelier import noyau
+
+        cfg = env_atelier["config"]
+        # Cas A : commande active avec bail expiré + nature modifiée sur disque -> refusé avant récupération de bail
+        creer_commande(
+            cfg.dossier_commandes,
+            commande_id="cmd-bail-tamper",
+            depot="trone",
+            titre="Bail expiré falsifié",
+            demande_markdown="Demande.",
+            voie="normale",
+            etat_initial=Etat.SPEC_EN_COURS,
+            nature=Nature.MODIFICATION,
+        )
+        dossier_bail = cfg.dossier_commandes / "cmd-bail-tamper"
+        passe = datetime.now(PARIS) - timedelta(minutes=10)
+        acquerir_bail(dossier_bail, "cmd-bail-tamper", Etat.SPEC_EN_COURS, duree_s=30, maintenant=passe)
+        brut = json.loads((dossier_bail / "commande.json").read_text(encoding="utf-8"))
+        brut["nature"] = Nature.ETUDE.value
+        ecrire_json_atomique(dossier_bail / "commande.json", brut)
+
+        with pytest.raises(CommandeCorrompue) as exc_rec:
+            recuperer_interrompues(cfg.dossier_commandes)
+        assert exc_rec.value.code == "COMMANDE_CORROMPUE"
+        # Le bail et l'état sur disque n'ont pas été altérés
+        assert lire_bail(dossier_bail) is not None
+        assert json.loads((dossier_bail / "commande.json").read_text(encoding="utf-8"))["etat"] == "spec_en_cours"
+
+        # Restaurer pour tester le cas B (reprendre)
+        brut["nature"] = Nature.MODIFICATION.value
+        ecrire_json_atomique(dossier_bail / "commande.json", brut)
+        rec = recuperer_interrompues(cfg.dossier_commandes)
+        assert len(rec) == 1 and rec[0]["etat"] == "interrompue"
+
+        brut_int = json.loads((dossier_bail / "commande.json").read_text(encoding="utf-8"))
+        brut_int["nature"] = Nature.ANALYSE.value
+        ecrire_json_atomique(dossier_bail / "commande.json", brut_int)
+        with pytest.raises(CommandeCorrompue) as exc_rep:
+            noyau.reprendre("cmd-bail-tamper", config=cfg, lancer_travailleur=False)
+        assert exc_rep.value.code == "COMMANDE_CORROMPUE"
+
+        # Cas C : commande historique (sans identite.json ni journal) -> `modification` imposée
+        dossier_leg = cfg.dossier_commandes / "cmd-historique-tamper"
+        dossier_leg.mkdir()
+        ecrire_json_atomique(
+            dossier_leg / "commande.json",
+            {
+                "schema_version": SCHEMA_COMMANDE_VERSION,
+                "id": "cmd-historique-tamper",
+                "depot": "trone",
+                "titre": "Historique",
+                "nature": "analyse",
+                "voie": "normale",
+                "etat": "echec",
+                "revision": 2,
+                "cree_le": "2026-12-20T10:00:00+01:00",
+                "modifie_le": "2026-12-20T10:00:00+01:00",
+                "cles_idempotence": {},
+                "historique_etats": [],
+            },
+        )
+        with pytest.raises(CommandeCorrompue) as exc_leg:
+            lire_commande(cfg.dossier_commandes, "cmd-historique-tamper")
+        assert exc_leg.value.code == "COMMANDE_CORROMPUE"
+
+    def test_conversation_id_edite_sur_disque_refuse(
+        self, env_atelier: dict[str, object]
+    ) -> None:
+        """Ajout, retrait, remplacement ou traversée de `conversation_id` sur disque sont refusés."""
+        from atelier import interface
+
+        cfg = env_atelier["config"]
+        # 1. Commande créée avec conversation_id défini
+        creer_commande(
+            cfg.dossier_commandes,
+            commande_id="cmd-conv-1",
+            depot="trone",
+            titre="Avec conversation",
+            demande_markdown="Demande.",
+            voie="normale",
+            etat_initial=Etat.ANALYSE_EN_COURS,
+            nature=Nature.ANALYSE,
+            conversation_id="conv-origine-1",
+        )
+        dossier_1 = cfg.dossier_commandes / "cmd-conv-1"
+        chemin_1 = dossier_1 / "commande.json"
+        original_1 = json.loads(chemin_1.read_text(encoding="utf-8"))
+
+        # 1a. Remplacement par une autre valeur syntaxiquement valide
+        mod_rempl = dict(original_1, conversation_id="conv-autre-2")
+        ecrire_json_atomique(chemin_1, mod_rempl)
+        with pytest.raises(CommandeCorrompue) as exc_r:
+            lire_commande(cfg.dossier_commandes, "cmd-conv-1")
+        assert exc_r.value.code == "COMMANDE_CORROMPUE"
+        with pytest.raises(CommandeCorrompue) as exc_tr:
+            transitionner(
+                cfg.dossier_commandes,
+                "cmd-conv-1",
+                Etat.ECHEC,
+                revision_attendue=1,
+                action="echec",
+            )
+        assert exc_tr.value.code == "COMMANDE_CORROMPUE"
+
+        # 1b. Remplacement par un chemin dangereux (`../../autre`)
+        mod_trav = dict(original_1, conversation_id="../../autre")
+        ecrire_json_atomique(chemin_1, mod_trav)
+        with pytest.raises(CommandeCorrompue) as exc_t:
+            lire_commande(cfg.dossier_commandes, "cmd-conv-1")
+        assert exc_t.value.code == "COMMANDE_CORROMPUE"
+        rep_api = interface.commande(cfg, "cmd-conv-1")
+        assert rep_api["ok"] is False
+        assert rep_api["erreur"]["code"] == "COMMANDE_CORROMPUE"
+
+        # 1c. Retrait (None ou suppression de la clé)
+        ecrire_json_atomique(chemin_1, dict(original_1, conversation_id=None))
+        with pytest.raises(CommandeCorrompue) as exc_n:
+            lire_commande(cfg.dossier_commandes, "cmd-conv-1")
+        assert exc_n.value.code == "COMMANDE_CORROMPUE"
+
+        sans_cle = dict(original_1)
+        sans_cle.pop("conversation_id", None)
+        ecrire_json_atomique(chemin_1, sans_cle)
+        with pytest.raises(CommandeCorrompue) as exc_s:
+            lire_commande(cfg.dossier_commandes, "cmd-conv-1")
+        assert exc_s.value.code == "COMMANDE_CORROMPUE"
+
+        # 1d. Falsification simultanée de identite.json et commande.json détectée via journal.jsonl
+        identite_orig = json.loads((dossier_1 / "identite.json").read_text(encoding="utf-8"))
+        ecrire_json_atomique(dossier_1 / "identite.json", dict(identite_orig, conversation_id="conv-forgee"))
+        ecrire_json_atomique(chemin_1, dict(original_1, conversation_id="conv-forgee"))
+        with pytest.raises(CommandeCorrompue):
+            lire_commande(cfg.dossier_commandes, "cmd-conv-1")
+
+        # Restaurer la commande 1 pour vérifier que la lecture redevient valide
+        ecrire_json_atomique(dossier_1 / "identite.json", identite_orig)
+        ecrire_json_atomique(chemin_1, original_1)
+        assert lire_commande(cfg.dossier_commandes, "cmd-conv-1")["conversation_id"] == "conv-origine-1"
+
+        # 2. Commande créée SANS conversation_id -> ajout sur disque refusé
+        creer_commande(
+            cfg.dossier_commandes,
+            commande_id="cmd-conv-2",
+            depot="trone",
+            titre="Sans conversation",
+            demande_markdown="Demande.",
+            voie="normale",
+            etat_initial=Etat.SPEC_EN_COURS,
+            nature=Nature.MODIFICATION,
+            conversation_id=None,
+        )
+        chemin_2 = cfg.dossier_commandes / "cmd-conv-2" / "commande.json"
+        original_2 = json.loads(chemin_2.read_text(encoding="utf-8"))
+        ecrire_json_atomique(chemin_2, dict(original_2, conversation_id="conv-ajoutee"))
+        with pytest.raises(CommandeCorrompue) as exc_a:
+            lire_commande(cfg.dossier_commandes, "cmd-conv-2")
+        assert exc_a.value.code == "COMMANDE_CORROMPUE"
 
 
 class TestBailEtRecuperation:

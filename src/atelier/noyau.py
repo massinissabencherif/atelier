@@ -42,6 +42,7 @@ from atelier.erreurs import (
     ConfigurationInvalide,
     DemandeInvalide,
     ErreurAtelier,
+    ErreurBranche,
     ErreurIntegration,
     ErreurVerification,
     NonImplemente,
@@ -1885,15 +1886,40 @@ def _est_depot_git(chemin: Path) -> bool:
     if not chemin.is_dir():
         return False
     try:
-        res = subprocess.run(
-            ["git", "-C", str(chemin), "rev-parse", "--git-dir"],
+        cible = chemin.resolve()
+        res_top = subprocess.run(
+            ["git", "-C", str(chemin), "rev-parse", "--show-toplevel"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             check=False,
             timeout=5,
         )
-        return res.returncode == 0
+        if res_top.returncode == 0 and res_top.stdout.strip():
+            return Path(res_top.stdout.strip()).resolve() == cible
+        res_bare = subprocess.run(
+            ["git", "-C", str(chemin), "rev-parse", "--is-bare-repository"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        if res_bare.returncode == 0 and res_bare.stdout.strip() == "true":
+            res_gd = subprocess.run(
+                ["git", "-C", str(chemin), "rev-parse", "--git-dir"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=5,
+            )
+            if res_gd.returncode == 0 and res_gd.stdout.strip():
+                gd = Path(res_gd.stdout.strip())
+                if not gd.is_absolute():
+                    gd = chemin / gd
+                return gd.resolve() == cible
+        return False
     except (OSError, subprocess.SubprocessError):
         return False
 
@@ -1907,65 +1933,54 @@ def classer(
 ) -> dict[str, Any]:
     """Classe une commande dont le rapport est prêt (`rapport_pret`, idempotent).
 
-    Pour une commande de nature `etude`, supprime localement ses branches `etude/<id>/*`
-    sans jamais pousser ni toucher au dépôt distant.
+    Pour une commande de nature `etude`, vérifie la présence du dépôt Git local,
+    supprime localement ses branches `etude/<id>/*` sans jamais pousser ni toucher
+    au dépôt distant, et vérifie la suppression avant de poser `classee=true`.
     """
     cfg = config or charger_config()
     _verifier_baux_et_recuperer(cfg)
-    cmd = lire_commande(cfg.dossier_commandes, commande_id)
 
-    if cmd["etat"] != Etat.RAPPORT_PRET.value:
-        raise TransitionInterdite(
-            f"Impossible de classer une commande dans l'état {cmd['etat']!r} "
-            f"(attendu : {Etat.RAPPORT_PRET.value!r})",
-            details={
-                "commande_id": commande_id,
-                "etat": cmd["etat"],
-                "etat_attendu": Etat.RAPPORT_PRET.value,
-            },
-        )
+    def _nettoyer_etude_avant_classement(cmd_verrouillee: dict[str, Any]) -> dict[str, Any] | None:
+        if str(cmd_verrouillee.get("nature") or NATURE_DEFAUT.value) != Nature.ETUDE.value:
+            return None
+        nom_depot = str(cmd_verrouillee["depot"])
+        depot = cfg.depots.get(nom_depot)
+        if depot is None:
+            raise ConfigurationInvalide(
+                f"Impossible de classer l'étude {commande_id} : dépôt {nom_depot!r} non déclaré",
+                details={"commande_id": commande_id, "depot": nom_depot},
+            )
+        if not depot.chemin.is_dir():
+            raise ErreurBranche(
+                f"Impossible de classer l'étude {commande_id} : "
+                f"dépôt local {nom_depot!r} absent ({depot.chemin})",
+                code="DEPOT_ABSENT",
+                details={
+                    "commande_id": commande_id,
+                    "depot": nom_depot,
+                    "chemin": str(depot.chemin),
+                },
+            )
+        if not _est_depot_git(depot.chemin):
+            raise ErreurBranche(
+                f"Impossible de classer l'étude {commande_id} : "
+                f"{depot.chemin} n'est pas reconnu comme dépôt Git",
+                code="DEPOT_GIT_INVALIDE",
+                details={
+                    "commande_id": commande_id,
+                    "depot": nom_depot,
+                    "chemin": str(depot.chemin),
+                },
+            )
+        branches_supprimees = supprimer_branches_etude(depot.chemin, commande_id)
+        return {"branches_supprimees": branches_supprimees} if branches_supprimees else None
 
-    est_deja_classee = bool(cmd.get("classee", False))
-    cles = cmd.get("cles_idempotence", {})
-    cle_eff = (
-        cle_idempotence
-        if cle_idempotence is not None
-        else (
-            cle_idempotence_action(commande_id, revision, "classer")
-            if revision is not None
-            else None
-        )
-    )
-    if (
-        not est_deja_classee
-        and (cle_eff is None or cle_eff not in cles)
-        and revision is not None
-        and int(cmd["revision"]) != revision
-    ):
-        raise RevisionPerimee(
-            f"Révision périmée pour {commande_id} : attendue {revision}, actuelle {cmd['revision']}",
-            details={
-                "commande_id": commande_id,
-                "revision_attendue": revision,
-                "revision_actuelle": int(cmd["revision"]),
-                "etat_actuel": cmd["etat"],
-            },
-        )
-
-    branches_supprimees: list[str] = []
-    if str(cmd.get("nature") or NATURE_DEFAUT.value) == Nature.ETUDE.value:
-        depot = cfg.depots.get(str(cmd["depot"]))
-        if depot is not None and _est_depot_git(depot.chemin):
-            branches_supprimees = supprimer_branches_etude(depot.chemin, commande_id)
-
-    details = {"branches_supprimees": branches_supprimees} if branches_supprimees else None
     cmd_maj, _deja = classer_commande(
         cfg.dossier_commandes,
         commande_id,
         revision_attendue=revision,
-        cle_idempotence=cle_eff,
-        details_journal=details,
-        details_archives=details,
+        cle_idempotence=cle_idempotence,
+        avant_classement=_nettoyer_etude_avant_classement,
     )
     reconcilier_commande(cfg, commande_id)
     return cmd_maj

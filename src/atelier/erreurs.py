@@ -58,6 +58,10 @@ class ErreurStockage(ErreurAtelier):
     code_par_defaut = "ERREUR_STOCKAGE"
 
 
+class CommandeCorrompue(ErreurStockage):
+    code_par_defaut = "COMMANDE_CORROMPUE"
+
+
 class BailPerdu(ErreurAtelier):
     code_par_defaut = "BAIL_PERDU"
 
