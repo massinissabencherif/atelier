@@ -27,7 +27,7 @@ import secrets
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -452,11 +452,33 @@ def etiquette_execution(execution: dict[str, Any]) -> str:
     return f"{execution['variante']} / {execution['configuration']} / {execution['test']}"
 
 
+def empreinte_environnement(depot: DepotDeclare) -> str:
+    """Empreinte de la déclaration du dépôt : commandes de test, image, réseau, limites, voisins, cartouche.
+
+    Le plan ne nomme que des tests ; c'est cette déclaration qui décide de ce qui part dans l'Enclume.
+    """
+    brut = json.dumps(asdict(depot), sort_keys=True, ensure_ascii=False, default=str)
+    return f"sha256:{hashlib.sha256(brut.encode('utf-8')).hexdigest()}"
+
+
+def verifier_environnement_inchange(depot: DepotDeclare, attendue: Any) -> None:
+    """Refuse toute dérive de `depots.toml` depuis le plan montré à Massi."""
+    if attendue != empreinte_environnement(depot):
+        raise PlanInvalide(
+            f"La déclaration du dépôt {depot.nom!r} (depots.toml) a été modifiée depuis le plan proposé : "
+            "demande une correction du plan pour voir ce qui partira vraiment",
+            code="ENVIRONNEMENT_ETUDE_MODIFIE",
+            details={"depot": depot.nom},
+        )
+
+
 def verifier_plan_etude_valide_et_fige(
     dossier: Path,
     commande: dict[str, Any],
     config: Config,
     depot: DepotDeclare,
+    *,
+    controler_environnement: bool = True,
 ) -> tuple[dict[str, Any], str, str]:
     """Vérifie que le plan d'étude a été validé par Massi, que son SHA-256 est intact et que `base_sha` est figé."""
     if commande.get("plan_etude_valide") is not True:
@@ -523,6 +545,8 @@ def verifier_plan_etude_valide_et_fige(
         ) from exc
 
     plan_valide = valider_plan_etude(donnees_plan, config, depot_attendu=depot.nom)
+    if controler_environnement:
+        verifier_environnement_inchange(depot, commande.get("environnement_etude_sha256"))
 
     base_sha = commande.get("base_sha")
     if not isinstance(base_sha, str) or not base_sha.strip():
@@ -609,6 +633,19 @@ def _bloc_texte_sur(texte: str, langage: str = "text") -> list[str]:
     return [f"{cloture}{langage}", corps, cloture]
 
 
+def _decrire_environnement(depot: DepotDeclare) -> str:
+    limites = depot.limites
+    voisins = ", ".join(f"{v.nom} ({v.chemin})" for v in depot.voisins.values()) or "aucun"
+    return "\n".join(
+        [
+            f"Image : {depot.image}",
+            f"Réseau : {depot.reseau}",
+            f"Limites par exécution : {limites.duree_s} s, {limites.memoire_mo} Mo, {limites.cpus} processeur(s)",
+            f"Dépôts voisins envoyés avec : {voisins}",
+        ]
+    )
+
+
 def rendre_plan_etude_markdown(
     plan_etude: dict[str, Any],
     *,
@@ -632,6 +669,10 @@ def rendre_plan_etude_markdown(
             f"(plafond dur : {DUREE_MAX_ETUDE_MIN} min ; couvre les exécutions dans l'Enclume et "
             "les comparaisons au Banc, hors fabrication et relecture des variantes qui ont leurs propres délais)",
             f"- **Nombre d'exécutions** : {len(plan_etude['executions'])} (plafond dur : {MAX_EXECUTIONS_ETUDE})",
+            "",
+            "## Environnement d'exécution",
+            "",
+            *_bloc_texte_sur(_decrire_environnement(depot), "text"),
             "",
             "## Question",
             "",
@@ -2397,7 +2438,8 @@ def executer_rapport_etude(
     """Produit `(rapport_json, rapport_md)` pour une étude en `rapport_en_cours`."""
     dossier = Path(config.dossier_commandes) / commande_id
     plan_etude, sha_plan, base_sha = verifier_plan_etude_valide_et_fige(
-        dossier, commande, config, depot
+        # Tout a déjà tourné : une déclaration modifiée depuis ne doit pas faire perdre le rapport.
+        dossier, commande, config, depot, controler_environnement=False
     )
     chemin_exec = dossier / "etude" / "executions.json"
     if not chemin_exec.is_file():

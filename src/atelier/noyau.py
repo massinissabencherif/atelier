@@ -53,12 +53,14 @@ from atelier.erreurs import (
 )
 from atelier.etats import ETATS_ACTIFS, NATURE_DEFAUT, Etat, Nature
 from atelier.etude import (
+    empreinte_environnement,
     executer_executions_etude,
     executer_fabrication_etude,
     executer_planification_etude,
     executer_rapport_etude,
     valider_plan_etude as valider_contenu_plan_etude,
     valider_question_etude,
+    verifier_environnement_inchange,
 )
 from atelier.fabrication import charger_etat_passe, executer_fabrication, numero_passe_courante
 from atelier.livraison import (
@@ -698,6 +700,7 @@ def executer_etape(
             mises_a_jour={
                 "plan_etude_valide": False,
                 "plan_etude_propose_sha256": sha_plan_propose,
+                "environnement_etude_sha256": empreinte_environnement(depot),
                 "plan_etude_sha256": None,
                 "plan_etude_valide_le": None,
                 "etape_echec": None,
@@ -1625,6 +1628,9 @@ def valider_plan_etude(
                 "sha_actuel": sha_plan,
             },
         )
+    verifier_environnement_inchange(
+        cfg.depots[str(cmd["depot"])], cmd.get("environnement_etude_sha256")
+    )
     cible = Etat.ETUDE_FABRICATION if plan_valide["variantes"] else Etat.ETUDE_EXECUTION
     jeton_bail = secrets.token_hex(16) if lancer_travailleur else None
 
@@ -1699,6 +1705,7 @@ def corriger_plan_etude(
             "remarques": remarques,
             "plan_etude_valide": False,
             "plan_etude_propose_sha256": None,
+            "environnement_etude_sha256": None,
             "plan_etude_sha256": None,
             "plan_etude_valide_le": None,
         },

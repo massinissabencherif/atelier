@@ -2113,3 +2113,61 @@ def test_annulation_supprime_les_branches(tmp_path: Path) -> None:
     cmd_c_ab = noyau.abandonner(cmd_c["id"], revision=int(cmd_c["revision"]), config=cfg_c)
     assert cmd_c_ab["etat"] == Etat.ABANDONNEE.value
     assert lister_branches_etude(depot_c, cmd_c["id"]) == []
+
+
+def _avec_test_modifie(cfg: Any) -> Any:
+    """Même configuration, relue après une modification de `depots.toml` : la commande du test a changé."""
+    from dataclasses import replace
+
+    depot = cfg.depots["trone"]
+    tests = {nom: cmd + " && echo ajoute" for nom, cmd in depot.tests.items()}
+    return replace(cfg, depots={**cfg.depots, "trone": replace(depot, tests=tests)})
+
+
+def test_declaration_modifiee_avant_validation_refusee_puis_plan_corrige(tmp_path: Path) -> None:
+    from atelier.erreurs import PlanInvalide
+
+    cfg = _creer_env_etude(tmp_path)["config"]
+    cmd = noyau.commander_etude("Étude.", "trone", config=cfg, lancer_travailleur=False)
+    cmd = noyau.executer_etape(cfg, cmd["id"], Etat.ETUDE_PLAN_EN_COURS, revision_attendue=int(cmd["revision"]))
+    plan_md = (cfg.dossier_commandes / cmd["id"] / "plan_etude.md").read_text(encoding="utf-8")
+    assert f"Image : {cfg.depots['trone'].image}" in plan_md
+
+    modifiee = _avec_test_modifie(cfg)
+    with pytest.raises(PlanInvalide, match="depots.toml"):
+        noyau.valider_plan_etude(cmd["id"], revision=int(cmd["revision"]), config=modifiee, lancer_travailleur=False)
+
+    # Une correction du plan montre la nouvelle commande, puis la validation passe.
+    cmd = noyau.corriger_plan_etude(
+        cmd["id"], "Reprends.", revision=int(cmd["revision"]), config=modifiee, lancer_travailleur=False
+    )
+    cmd = noyau.executer_etape(modifiee, cmd["id"], Etat.ETUDE_PLAN_EN_COURS, revision_attendue=int(cmd["revision"]))
+    plan_md = (cfg.dossier_commandes / cmd["id"] / "plan_etude.md").read_text(encoding="utf-8")
+    assert "echo ajoute" in plan_md
+    cmd = noyau.valider_plan_etude(
+        cmd["id"], revision=int(cmd["revision"]), config=modifiee, lancer_travailleur=False
+    )
+    assert cmd["plan_etude_valide"] is True
+
+
+def test_declaration_modifiee_apres_validation_rien_ne_part(tmp_path: Path) -> None:
+    env = _creer_env_etude(tmp_path)
+    cfg = env["config"]
+    cmd = noyau.commander_etude("Étude.", "trone", config=cfg, lancer_travailleur=False)
+    cmd = noyau.executer_etape(cfg, cmd["id"], Etat.ETUDE_PLAN_EN_COURS, revision_attendue=int(cmd["revision"]))
+    cmd = noyau.valider_plan_etude(cmd["id"], revision=int(cmd["revision"]), config=cfg, lancer_travailleur=False)
+
+    def enclume_interdite(**_kw: Any) -> Any:
+        raise AssertionError("l'Enclume ne doit pas être appelée")
+
+    fin = noyau.executer_etape(
+        _avec_test_modifie(cfg),
+        cmd["id"],
+        Etat(cmd["etat"]),
+        revision_attendue=int(cmd["revision"]),
+        lecteur_quotas=_vigie_ok,
+        lanceur_enclume=enclume_interdite,
+    )
+    assert fin["etat"] == Etat.ECHEC.value
+    assert "depots.toml" in fin["motif_echec"]
+    assert env["lire_traces_delegue"]() == []
