@@ -23,6 +23,12 @@ from atelier.stockage import ecrire_atomique, ecrire_json_atomique, ecrire_resul
 SCHEMA_SPEC_VERSION = 1
 SCHEMA_LIVRAISON_VERSION = 1
 MAX_LONGUEUR_CONSIGNE_ANALYSE = 8000
+MAX_LONGUEUR_VERDICT_ETUDE = 2000
+MAX_LIGNES_TABLEAU_ETUDE = 40
+MAX_LONGUEUR_EXECUTION_TABLEAU_ETUDE = 200
+MAX_LONGUEUR_RESULTAT_TABLEAU_ETUDE = 500
+MAX_LIMITES_ETUDE = 30
+MAX_LONGUEUR_LIMITE_ETUDE = 500
 
 # Claude Code ne consulte que les règles `Read(chemin)`, qui gouvernent aussi Glob et Grep. Les règles `Glob` et `Grep`
 # ne protègent rien par elles-mêmes : elles restent pour dire l'intention, ne jamais retirer `Read` en comptant sur elles.
@@ -177,22 +183,40 @@ SCHEMA_RAPPORT_ETUDE: dict[str, Any] = {
     "additionalProperties": False,
     "required": ["verdict", "tableau", "limites"],
     "properties": {
-        "verdict": {"type": "string", "minLength": 1},
+        "verdict": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": MAX_LONGUEUR_VERDICT_ETUDE,
+        },
         "tableau": {
             "type": "array",
+            "maxItems": MAX_LIGNES_TABLEAU_ETUDE,
             "items": {
                 "type": "object",
                 "additionalProperties": False,
                 "required": ["execution", "resultat"],
                 "properties": {
-                    "execution": {"type": "string", "minLength": 1},
-                    "resultat": {"type": "string", "minLength": 1},
+                    "execution": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": MAX_LONGUEUR_EXECUTION_TABLEAU_ETUDE,
+                    },
+                    "resultat": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": MAX_LONGUEUR_RESULTAT_TABLEAU_ETUDE,
+                    },
                 },
             },
         },
         "limites": {
             "type": "array",
-            "items": {"type": "string", "minLength": 1},
+            "maxItems": MAX_LIMITES_ETUDE,
+            "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": MAX_LONGUEUR_LIMITE_ETUDE,
+            },
         },
     },
 }
@@ -1147,6 +1171,16 @@ def consolider_rapport_analyse(
     raise AssertionError("Inatteignable")
 
 
+def _verifier_sans_caracteres_controle_rapport(texte: str, champ: str) -> str:
+    if any((ord(c) < 32 and c != "\n") or 0x7F <= ord(c) <= 0x9F for c in texte):
+        raise ErreurArchitecte(
+            f"Caractère de contrôle interdit dans {champ}",
+            code="SORTIE_ARCHITECTE_INVALIDE",
+            details={"champ": champ},
+        )
+    return texte
+
+
 def valider_sortie_rapport_etude(donnees: Any) -> dict[str, Any]:
     """Valide strictement la sortie JSON de rédaction de rapport d'étude."""
     if not isinstance(donnees, dict):
@@ -1164,13 +1198,24 @@ def valider_sortie_rapport_etude(donnees: Any) -> dict[str, Any]:
             details={"manquantes": sorted(manquantes), "inconnues": sorted(inconnues)},
         )
 
-    verdict = _verifier_texte_non_vide(donnees["verdict"], "verdict")
+    verdict = _verifier_sans_caracteres_controle_rapport(
+        _verifier_texte_non_vide(
+            donnees["verdict"], "verdict", max_len=MAX_LONGUEUR_VERDICT_ETUDE
+        ),
+        "verdict",
+    )
     tableau_brut = donnees["tableau"]
     if not isinstance(tableau_brut, list):
         raise ErreurArchitecte(
             "Champ 'tableau' doit être une liste",
             code="SORTIE_ARCHITECTE_INVALIDE",
             details={"champ": "tableau"},
+        )
+    if len(tableau_brut) > MAX_LIGNES_TABLEAU_ETUDE:
+        raise ErreurArchitecte(
+            f"Champ 'tableau' contient trop de lignes ({len(tableau_brut)} > {MAX_LIGNES_TABLEAU_ETUDE})",
+            code="SORTIE_ARCHITECTE_INVALIDE",
+            details={"champ": "tableau", "nb_lignes": len(tableau_brut)},
         )
     cles_ligne = {"execution", "resultat"}
     tableau: list[dict[str, str]] = []
@@ -1189,18 +1234,49 @@ def valider_sortie_rapport_etude(donnees: Any) -> dict[str, Any]:
                 code="SORTIE_ARCHITECTE_INVALIDE",
                 details={"ligne": idx, "manquantes": sorted(manq_l), "inconnues": sorted(inc_l)},
             )
-        tableau.append(
-            {
-                "execution": _verifier_texte_non_vide(
-                    item["execution"], f"tableau[{idx}].execution"
-                ),
-                "resultat": _verifier_texte_non_vide(
-                    item["resultat"], f"tableau[{idx}].resultat"
-                ),
-            }
+        exec_txt = _verifier_sans_caracteres_controle_rapport(
+            _verifier_texte_non_vide(
+                item["execution"],
+                f"tableau[{idx}].execution",
+                max_len=MAX_LONGUEUR_EXECUTION_TABLEAU_ETUDE,
+            ),
+            f"tableau[{idx}].execution",
         )
+        res_txt = _verifier_sans_caracteres_controle_rapport(
+            _verifier_texte_non_vide(
+                item["resultat"],
+                f"tableau[{idx}].resultat",
+                max_len=MAX_LONGUEUR_RESULTAT_TABLEAU_ETUDE,
+            ),
+            f"tableau[{idx}].resultat",
+        )
+        tableau.append({"execution": exec_txt, "resultat": res_txt})
 
-    limites = _verifier_liste_textes(donnees["limites"], "limites", min_items=0)
+    limites_brutes = donnees["limites"]
+    if not isinstance(limites_brutes, list):
+        raise ErreurArchitecte(
+            "Champ 'limites' doit être une liste",
+            code="SORTIE_ARCHITECTE_INVALIDE",
+            details={"champ": "limites"},
+        )
+    if len(limites_brutes) > MAX_LIMITES_ETUDE:
+        raise ErreurArchitecte(
+            f"Champ 'limites' contient trop d'entrées ({len(limites_brutes)} > {MAX_LIMITES_ETUDE})",
+            code="SORTIE_ARCHITECTE_INVALIDE",
+            details={"champ": "limites", "nb_limites": len(limites_brutes)},
+        )
+    limites: list[str] = []
+    for idx, lim in enumerate(limites_brutes, start=1):
+        lim_txt = _verifier_sans_caracteres_controle_rapport(
+            _verifier_texte_non_vide(
+                lim,
+                f"limites[{idx}]",
+                max_len=MAX_LONGUEUR_LIMITE_ETUDE,
+            ),
+            f"limites[{idx}]",
+        )
+        limites.append(lim_txt)
+
     return {
         "verdict": verdict,
         "tableau": tableau,

@@ -47,6 +47,7 @@ from atelier.erreurs import (
     ErreurIntegration,
     ErreurVerification,
     NonImplemente,
+    PlanInvalide,
     RevisionPerimee,
     TransitionInterdite,
 )
@@ -361,6 +362,9 @@ def _finaliser_annulation_si_demandee(
         Etat.ABANDONNEE,
         revision_attendue=int(cmd["revision"]),
         action="annulation_terminee",
+        avant_transition=lambda c: _nettoyer_branches_etude_verifie(
+            config, commande_id, c, action_label="annuler"
+        ),
     )
     reconcilier_commande(config, commande_id)
     return True
@@ -657,12 +661,16 @@ def executer_etape(
 
     if etape == Etat.ETUDE_PLAN_EN_COURS:
         try:
-            plan_etude, plan_etude_md = executer_planification_etude(
-                config=config,
-                commande_id=commande_id,
-                commande=cmd,
-                depot=depot,
-                evenement_arret=evenement_arret,
+            plan_etude, plan_etude_md, plan_etude_bytes, sha_plan_propose = (
+                executer_planification_etude(
+                    config=config,
+                    commande_id=commande_id,
+                    commande=cmd,
+                    depot=depot,
+                    revision_attendue=revision_attendue,
+                    jeton_bail=jeton_bail,
+                    evenement_arret=evenement_arret,
+                )
             )
         except BailPerdu:
             raise
@@ -689,6 +697,7 @@ def executer_etape(
             action="plan_etude_propose",
             mises_a_jour={
                 "plan_etude_valide": False,
+                "plan_etude_propose_sha256": sha_plan_propose,
                 "plan_etude_sha256": None,
                 "plan_etude_valide_le": None,
                 "etape_echec": None,
@@ -699,16 +708,18 @@ def executer_etape(
                 "nb_variantes": len(plan_etude["variantes"]),
                 "nb_executions": len(plan_etude["executions"]),
                 "duree_max_min": plan_etude["duree_max_min"],
+                "plan_etude_propose_sha256": sha_plan_propose,
             },
             details_archives={
                 "nb_variantes": len(plan_etude["variantes"]),
                 "nb_executions": len(plan_etude["executions"]),
                 "duree_max_min": plan_etude["duree_max_min"],
+                "plan_etude_propose_sha256": sha_plan_propose,
             },
             jeton_bail=jeton_bail,
             etat_attendu=Etat.ETUDE_PLAN_EN_COURS,
             fichiers_resultat={
-                dossier / "plan_etude.json": plan_etude,
+                dossier / "plan_etude.json": plan_etude_bytes,
                 dossier / "plan_etude.md": plan_etude_md,
             },
         )
@@ -1602,6 +1613,18 @@ def valider_plan_etude(
         depot_attendu=str(cmd["depot"]),
     )
     sha_plan = f"sha256:{hashlib.sha256(brut_bytes).hexdigest()}"
+    sha_propose = cmd.get("plan_etude_propose_sha256")
+    if isinstance(sha_propose, str) and sha_propose and sha_plan != sha_propose:
+        raise PlanInvalide(
+            "Le fichier plan_etude.json a été modifié entre sa proposition et sa validation "
+            f"(empreinte proposée {sha_propose[:19]}…, actuelle {sha_plan[:19]}…)",
+            code="PLAN_ETUDE_MODIFIE",
+            details={
+                "commande_id": commande_id,
+                "sha_propose": sha_propose,
+                "sha_actuel": sha_plan,
+            },
+        )
     cible = Etat.ETUDE_FABRICATION if plan_valide["variantes"] else Etat.ETUDE_EXECUTION
     jeton_bail = secrets.token_hex(16) if lancer_travailleur else None
 
@@ -1675,6 +1698,7 @@ def corriger_plan_etude(
         mises_a_jour={
             "remarques": remarques,
             "plan_etude_valide": False,
+            "plan_etude_propose_sha256": None,
             "plan_etude_sha256": None,
             "plan_etude_valide_le": None,
         },
@@ -1834,6 +1858,15 @@ def abandonner(
         if motif is not None and motif.strip():
             mises_a_jour["motif_abandon"] = motif.strip()
 
+        avant_abandon = (
+            (
+                lambda c: _nettoyer_branches_etude_verifie(
+                    cfg, commande_id, c, action_label="annuler"
+                )
+            )
+            if cible == Etat.ABANDONNEE
+            else None
+        )
         cmd_maj, deja = transitionner(
             cfg.dossier_commandes,
             commande_id,
@@ -1843,6 +1876,7 @@ def abandonner(
             cle_idempotence=cle,
             mises_a_jour=mises_a_jour or None,
             details_journal={"motif": motif.strip()} if motif and motif.strip() else None,
+            avant_transition=avant_abandon,
         )
     reconcilier_commande(cfg, commande_id)
     if not deja and cible == Etat.ANNULATION_DEMANDEE:
@@ -2436,6 +2470,49 @@ def _est_depot_git(chemin: Path) -> bool:
         return False
 
 
+def _nettoyer_branches_etude_verifie(
+    cfg: Config,
+    commande_id: str,
+    cmd_verrouillee: dict[str, Any],
+    *,
+    action_label: str,
+) -> dict[str, Any] | None:
+    """Supprime localement et vérifie la disparition des branches `etude/<id>/*` pour une étude."""
+    if str(cmd_verrouillee.get("nature") or NATURE_DEFAUT.value) != Nature.ETUDE.value:
+        return None
+    nom_depot = str(cmd_verrouillee["depot"])
+    depot = cfg.depots.get(nom_depot)
+    if depot is None:
+        raise ConfigurationInvalide(
+            f"Impossible de {action_label} l'étude {commande_id} : dépôt {nom_depot!r} non déclaré",
+            details={"commande_id": commande_id, "depot": nom_depot},
+        )
+    if not depot.chemin.is_dir():
+        raise ErreurBranche(
+            f"Impossible de {action_label} l'étude {commande_id} : "
+            f"dépôt local {nom_depot!r} absent ({depot.chemin})",
+            code="DEPOT_ABSENT",
+            details={
+                "commande_id": commande_id,
+                "depot": nom_depot,
+                "chemin": str(depot.chemin),
+            },
+        )
+    if not _est_depot_git(depot.chemin):
+        raise ErreurBranche(
+            f"Impossible de {action_label} l'étude {commande_id} : "
+            f"{depot.chemin} n'est pas reconnu comme dépôt Git",
+            code="DEPOT_GIT_INVALIDE",
+            details={
+                "commande_id": commande_id,
+                "depot": nom_depot,
+                "chemin": str(depot.chemin),
+            },
+        )
+    branches_supprimees = supprimer_branches_etude(depot.chemin, commande_id)
+    return {"branches_supprimees": branches_supprimees} if branches_supprimees else None
+
+
 def classer(
     commande_id: str,
     *,
@@ -2452,47 +2529,14 @@ def classer(
     cfg = config or charger_config()
     _verifier_baux_et_recuperer(cfg)
 
-    def _nettoyer_etude_avant_classement(cmd_verrouillee: dict[str, Any]) -> dict[str, Any] | None:
-        if str(cmd_verrouillee.get("nature") or NATURE_DEFAUT.value) != Nature.ETUDE.value:
-            return None
-        nom_depot = str(cmd_verrouillee["depot"])
-        depot = cfg.depots.get(nom_depot)
-        if depot is None:
-            raise ConfigurationInvalide(
-                f"Impossible de classer l'étude {commande_id} : dépôt {nom_depot!r} non déclaré",
-                details={"commande_id": commande_id, "depot": nom_depot},
-            )
-        if not depot.chemin.is_dir():
-            raise ErreurBranche(
-                f"Impossible de classer l'étude {commande_id} : "
-                f"dépôt local {nom_depot!r} absent ({depot.chemin})",
-                code="DEPOT_ABSENT",
-                details={
-                    "commande_id": commande_id,
-                    "depot": nom_depot,
-                    "chemin": str(depot.chemin),
-                },
-            )
-        if not _est_depot_git(depot.chemin):
-            raise ErreurBranche(
-                f"Impossible de classer l'étude {commande_id} : "
-                f"{depot.chemin} n'est pas reconnu comme dépôt Git",
-                code="DEPOT_GIT_INVALIDE",
-                details={
-                    "commande_id": commande_id,
-                    "depot": nom_depot,
-                    "chemin": str(depot.chemin),
-                },
-            )
-        branches_supprimees = supprimer_branches_etude(depot.chemin, commande_id)
-        return {"branches_supprimees": branches_supprimees} if branches_supprimees else None
-
     cmd_maj, _deja = classer_commande(
         cfg.dossier_commandes,
         commande_id,
         revision_attendue=revision,
         cle_idempotence=cle_idempotence,
-        avant_classement=_nettoyer_etude_avant_classement,
+        avant_classement=lambda c: _nettoyer_branches_etude_verifie(
+            cfg, commande_id, c, action_label="classer"
+        ),
     )
     reconcilier_commande(cfg, commande_id)
     return cmd_maj

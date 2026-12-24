@@ -286,6 +286,7 @@ def _creer_env_etude(
     avec_cartouche: bool = False,
     avec_voisin: bool = False,
     duree_limite_depot_s: int = 600,
+    tests_depot: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     depot_dir = tmp_path / "depots" / "trone"
     (depot_dir / "src").mkdir(parents=True)
@@ -375,6 +376,13 @@ def _creer_env_etude(
     voisins_bloc = (
         f'\n[depots.trone.voisins]\ncalculateur = "{voisin_dir}"\n' if avec_voisin and voisin_dir else ""
     )
+    tests_declares = tests_depot or {
+        "unit": "pytest -q",
+        "rapide": "pytest -q -k rapide",
+    }
+    tests_toml = "\n".join(
+        f"{nom} = {json.dumps(cmd, ensure_ascii=False)}" for nom, cmd in tests_declares.items()
+    )
     depots_toml = tmp_path / "depots.toml"
     depots_toml.write_text(
         f"""
@@ -385,8 +393,7 @@ image = "enclume-python"
 reseau = "paquets"
 {cartouche_ligne}
 [depots.trone.tests]
-unit = "pytest -q"
-rapide = "pytest -q -k rapide"
+{tests_toml}
 
 [depots.trone.limites]
 duree_s = {duree_limite_depot_s}
@@ -809,9 +816,11 @@ def test_etude_arretee_au_plafond_duree_rapport_partiel(
     durees_passees: list[int] = []
 
     def faux_enclume(**kwargs: Any) -> ResultatEnclume:
-        durees_passees.append(int(kwargs["duree_s"]))
-        # Chaque exécution consomme 35 s : 2 exécutions = 70 s > 60 s -> 3 et 4 non faites
-        horloge.t += 35.0
+        duree_demandee = int(kwargs["duree_s"])
+        durees_passees.append(duree_demandee)
+        # Le faux lanceur respecte le délai demandé : 1ère prend 35 s, 2ème bornée à 25 s -> total 60 s <= 60 s
+        consomme = min(35.0, float(duree_demandee))
+        horloge.t += consomme
         return ResultatEnclume(code=0, ident=f"enc-{len(durees_passees)}", dossier=None, sortie="ok", erreur=None)
 
     import atelier.etude as mod_etude
@@ -838,6 +847,8 @@ def test_etude_arretee_au_plafond_duree_rapport_partiel(
     bruts = rep["json"]["resultats_bruts"]
     assert len(bruts) == 4
     assert [r["statut"] for r in bruts] == ["reussi", "reussi", "non_faite", "non_faite"]
+    assert rep["json"]["temps_consomme_s"] <= 60.0
+    assert rep["json"]["temps_consomme_s"] == pytest.approx(60.0)
     assert rep["json"]["arret_plafond"] == "duree"
     assert "non faite" in rep["markdown"].lower()
     assert any("plafond" in lim.lower() for lim in rep["json"]["limites"])
@@ -1050,6 +1061,8 @@ def test_reprise_etude_garde_compteur_et_temps(
     env = _creer_env_etude(tmp_path, plan_etude_json=plan)
     cfg = env["config"]
 
+    import threading
+
     import atelier.etude as mod_etude
     import atelier.verification as mod_verif
     from atelier.erreurs import BailPerdu
@@ -1059,27 +1072,35 @@ def test_reprise_etude_garde_compteur_et_temps(
     monkeypatch.setattr(mod_verif.time, "monotonic", lambda: horloge.t)
 
     appels: list[tuple[str, int]] = []
-    phase = {"num": 1}
+    arret_ev = threading.Event()
 
     def faux_enclume(**kwargs: Any) -> ResultatEnclume:
         cmd_str = str(kwargs["commande"])
         duree_demandee = int(kwargs["duree_s"])
         appels.append((cmd_str, duree_demandee))
-        if phase["num"] == 1 and len(appels) == 2:
-            # 2ème exécution réussit (20s), puis panne simulée avant la 3ème
-            horloge.t += 20.0
-            return ResultatEnclume(code=0, ident="enc-2", dossier=None, sortie="ok 2", erreur=None)
-        if phase["num"] == 1 and len(appels) == 3:
-            # Simuler perte de bail avant d'enregistrer la 3ème
-            raise BailPerdu("Bail expiré simulé")
-        horloge.t += 25.0
-        return ResultatEnclume(code=0, ident=f"enc-{len(appels)}", dossier=None, sortie="ok", erreur=None)
+        if len(appels) == 1:
+            horloge.t += min(25.0, float(duree_demandee))
+            return ResultatEnclume(code=0, ident="enc-1", dossier=None, sortie="ok 1", erreur=None)
+        # 2ème exécution réussit (20s), puis le bail est perdu avant le lancement de la 3ème
+        horloge.t += min(20.0, float(duree_demandee))
+        return ResultatEnclume(code=0, ident="enc-2", dossier=None, sortie="ok 2", erreur=None)
+
+    ecrire_orig = mod_etude._ecrire_garde_etude
+
+    def ecrire_avec_arret_apres_2(*args: Any, **kwargs: Any) -> None:
+        ecrire_orig(*args, **kwargs)
+        # Déclencher la perte de bail juste après la sauvegarde du résultat #2
+        contenu = args[2] if len(args) > 2 else kwargs.get("contenu")
+        if isinstance(contenu, dict) and len(contenu.get("resultats", [])) == 2:
+            arret_ev.set()
+
+    monkeypatch.setattr(mod_etude, "_ecrire_garde_etude", ecrire_avec_arret_apres_2)
 
     cmd = noyau.commander_etude("Étude reprise.", "trone", config=cfg, lancer_travailleur=False)
     cmd = noyau.executer_etape(cfg, cmd["id"], Etat.ETUDE_PLAN_EN_COURS, revision_attendue=int(cmd["revision"]))
     cmd = noyau.valider_plan_etude(cmd["id"], revision=int(cmd["revision"]), config=cfg, lancer_travailleur=False)
 
-    # Phase 1 : exécutions 1 (25s) et 2 (20s) réussissent (total 45s), puis BailPerdu sur la 3ème
+    # Phase 1 : exécutions 1 (25s) et 2 (20s) réussissent (total 45s), puis BailPerdu avant la 3ème
     with pytest.raises(BailPerdu):
         noyau.executer_etape(
             cfg,
@@ -1087,7 +1108,10 @@ def test_reprise_etude_garde_compteur_et_temps(
             Etat.ETUDE_EXECUTION,
             revision_attendue=int(cmd["revision"]),
             lanceur_enclume=faux_enclume,
+            evenement_arret=arret_ev,
         )
+
+    monkeypatch.setattr(mod_etude, "_ecrire_garde_etude", ecrire_orig)
 
     # Simuler récupération d'interruption puis reprise
     cmd_interr, _ = transitionner(
@@ -1107,14 +1131,13 @@ def test_reprise_etude_garde_compteur_et_temps(
     assert cmd_rep["etat"] == Etat.ETUDE_EXECUTION.value
 
     # Phase 2 : reprise -> NE REJOUE PAS 1 ni 2 ; temps restant = 60 - 45 = 15s pour la 3ème, puis arrêt avant la 4ème !
-    phase["num"] = 2
     appels_phase2: list[tuple[str, int]] = []
 
     def faux_enclume_reprise(**kwargs: Any) -> ResultatEnclume:
         cmd_str = str(kwargs["commande"])
         duree_demandee = int(kwargs["duree_s"])
         appels_phase2.append((cmd_str, duree_demandee))
-        horloge.t += 20.0
+        horloge.t += min(20.0, float(duree_demandee))
         return ResultatEnclume(code=0, ident="enc-3", dossier=None, sortie="ok 3", erreur=None)
 
     cmd_fin = noyau.executer_etape(
@@ -1133,7 +1156,8 @@ def test_reprise_etude_garde_compteur_et_temps(
 
     rep = interface.rapport(cfg, cmd["id"])["donnees"]["json"]
     assert rep["nb_executions_effectuees"] == 3
-    assert rep["temps_consomme_s"] == pytest.approx(65.0)
+    assert rep["temps_consomme_s"] <= 60.0
+    assert rep["temps_consomme_s"] == pytest.approx(60.0)
     assert [r["statut"] for r in rep["resultats_bruts"]] == [
         "reussi",
         "reussi",
@@ -1478,3 +1502,614 @@ def test_interface_et_cli_etudier_et_valider(
     )
     # Attendre la fin du travailleur lancé par valider-plan-etude (sans perturber tmp_path)
     noyau.attendre_etape(cid_cli, config=cfg, delai_s=10.0)
+
+
+def test_variables_atteignent_la_seconde_commande(tmp_path: Path) -> None:
+    """Décision 1 : `env K=<quote> sh -c <quote(test)>` transmet K à toute chaîne `a && b`."""
+    from atelier.verification import construire_commande_enclume, executer_enclume
+
+    env = _creer_env_etude(
+        tmp_path,
+        tests_depot={"chaine": 'true && printf %s "$K"'},
+    )
+    depot = env["config"].depots["trone"]
+
+    # 1. Sans variable : commande identique à la déclaration, sans sh -c superflu
+    cmd_sans_env = construire_commande_enclume(depot, "chaine", {})
+    assert cmd_sans_env == 'true && printf %s "$K"'
+    assert construire_commande_enclume_etude(depot, "chaine", {}) == cmd_sans_env
+
+    # 2. Avec variable piégée : une seule fonction commune, exécutée par un vrai sh local
+    valeur = "valeur_seconde ; echo PIEGE '$(id)'"
+    cmd_avec_env = construire_commande_enclume(depot, "chaine", {"K": valeur})
+    assert construire_commande_enclume_etude(depot, "chaine", {"K": valeur}) == cmd_avec_env
+    assert "sh -c" in cmd_avec_env
+
+    res_sh = subprocess.run(
+        ["sh", "-c", cmd_avec_env],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=5,
+    )
+    assert res_sh.stdout == valeur
+
+    # 3. Vérifier qu'executer_enclume envoie exactement la même commande
+    commandes_recues: list[str] = []
+    base_sha = _git(env["depot_dir"], "rev-parse", "refs/heads/main")
+    executer_enclume(
+        commande_id="cmd-env-sh",
+        depot=depot,
+        plan={"tests": "chaine"},
+        head_sha_attendu=base_sha,
+        ref_cible=base_sha,
+        ref_verif_attendue=base_sha,
+        env_vars={"K": valeur},
+        lanceur_enclume=lambda **kw: (
+            commandes_recues.append(str(kw["commande"]))
+            or ResultatEnclume(code=0, ident="enc-sh", dossier=None, sortie="ok", erreur=None)
+        ),
+    )
+    assert commandes_recues == [cmd_avec_env]
+
+
+def test_mission_interrompue_debitee_jamais_relancee(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Décisions 3 & 8 : panne après retour Enclume ou Banc avant écriture -> débitée, `interrompue`, jamais relancée."""
+    import atelier.etude as mod_etude
+    import atelier.verification as mod_verif
+    from atelier.erreurs import BailPerdu
+
+    # --- Cas A : Panne simulée après le retour de l'Enclume, avant l'écriture du résultat ---
+    plan_a = _plan_etude_exemple(
+        variantes=[],
+        executions=[
+            {"variante": "reference", "configuration": "c1", "test": "unit", "env": {"N": "1"}},
+            {"variante": "reference", "configuration": "c2", "test": "unit", "env": {"N": "2"}},
+            {"variante": "reference", "configuration": "c3", "test": "unit", "env": {"N": "3"}},
+        ],
+        duree_max_min=1,  # 60 s
+    )
+    env_a = _creer_env_etude(tmp_path / "enclume_crash", plan_etude_json=plan_a, duree_limite_depot_s=30)
+    cfg_a = env_a["config"]
+    horloge_a = SimpleNamespace(t=3000.0)
+    monkeypatch.setattr(mod_etude.time, "monotonic", lambda: horloge_a.t)
+    monkeypatch.setattr(mod_verif.time, "monotonic", lambda: horloge_a.t)
+
+    appels_a: list[tuple[str, int]] = []
+
+    def faux_enclume_a(**kwargs: Any) -> ResultatEnclume:
+        cmd_str = str(kwargs["commande"])
+        delai = int(kwargs["duree_s"])
+        appels_a.append((cmd_str, delai))
+        horloge_a.t += min(10.0, float(delai))
+        return ResultatEnclume(code=0, ident=f"enc-{len(appels_a)}", dossier=None, sortie="ok", erreur=None)
+
+    ecrire_orig = mod_etude._ecrire_garde_etude
+    panne_a_declenchee = {"fait": False}
+
+    def ecrire_panne_apres_enclume_2(*args: Any, **kwargs: Any) -> None:
+        contenu = args[2] if len(args) > 2 else kwargs.get("contenu")
+        if (
+            not panne_a_declenchee["fait"]
+            and isinstance(contenu, dict)
+            and len(contenu.get("resultats", [])) == 2
+        ):
+            panne_a_declenchee["fait"] = True
+            raise BailPerdu("Panne simulée après retour Enclume #2, avant sauvegarde")
+        ecrire_orig(*args, **kwargs)
+
+    cmd_a = noyau.commander_etude("Test panne Enclume.", "trone", config=cfg_a, lancer_travailleur=False)
+    cmd_a = noyau.executer_etape(cfg_a, cmd_a["id"], Etat.ETUDE_PLAN_EN_COURS, revision_attendue=int(cmd_a["revision"]))
+    cmd_a = noyau.valider_plan_etude(cmd_a["id"], revision=int(cmd_a["revision"]), config=cfg_a, lancer_travailleur=False)
+
+    monkeypatch.setattr(mod_etude, "_ecrire_garde_etude", ecrire_panne_apres_enclume_2)
+    with pytest.raises(BailPerdu):
+        noyau.executer_etape(
+            cfg_a,
+            cmd_a["id"],
+            Etat.ETUDE_EXECUTION,
+            revision_attendue=int(cmd_a["revision"]),
+            lanceur_enclume=faux_enclume_a,
+        )
+    monkeypatch.setattr(mod_etude, "_ecrire_garde_etude", ecrire_orig)
+
+    # Vérifier qu'une intention en_cours (index=2, heure, delai_accorde_s=30) est persistée sur disque
+    exec_disque = json.loads((cfg_a.dossier_commandes / cmd_a["id"] / "etude" / "executions.json").read_text(encoding="utf-8"))
+    intention = exec_disque.get("mission_en_cours")
+    assert isinstance(intention, dict)
+    assert intention["statut"] == "en_cours"
+    assert intention["index"] == 2
+    assert intention["delai_accorde_s"] == 30
+    assert intention.get("heure")
+
+    # Reprise : #2 NE DOIT PAS être relancée ; elle compte pour 1 exécution et pour tout son délai (30 s)
+    cmd_a_int, _ = transitionner(
+        cfg_a.dossier_commandes,
+        cmd_a["id"],
+        Etat.INTERROMPUE,
+        revision_attendue=int(cmd_a["revision"]),
+        action="bail_expire",
+        mises_a_jour={"etape_interrompue": Etat.ETUDE_EXECUTION.value},
+    )
+    cmd_a_rep = noyau.reprendre(cmd_a["id"], revision=int(cmd_a_int["revision"]), config=cfg_a, lancer_travailleur=False)
+
+    appels_a_reprise: list[tuple[str, int]] = []
+
+    def faux_enclume_a_rep(**kwargs: Any) -> ResultatEnclume:
+        cmd_str = str(kwargs["commande"])
+        delai = int(kwargs["duree_s"])
+        appels_a_reprise.append((cmd_str, delai))
+        horloge_a.t += min(10.0, float(delai))
+        return ResultatEnclume(code=0, ident="enc-3", dossier=None, sortie="ok 3", erreur=None)
+
+    cmd_a_fin = noyau.executer_etape(
+        cfg_a,
+        cmd_a["id"],
+        Etat.ETUDE_EXECUTION,
+        revision_attendue=int(cmd_a_rep["revision"]),
+        lanceur_enclume=faux_enclume_a_rep,
+    )
+    assert cmd_a_fin["etat"] == Etat.RAPPORT_PRET.value
+    # Seule l'exécution #3 a été lancée à la reprise, avec délai borné à 60 - (10 + 30) = 20 s
+    assert len(appels_a_reprise) == 1
+    assert "N=3" in appels_a_reprise[0][0]
+    assert appels_a_reprise[0][1] == 20
+
+    rep_a = interface.rapport(cfg_a, cmd_a["id"])["donnees"]
+    assert rep_a["json"]["nb_executions_effectuees"] == 3
+    assert rep_a["json"]["temps_consomme_s"] == pytest.approx(50.0)
+    assert rep_a["json"]["temps_consomme_s"] <= 60.0
+    assert [r["statut"] for r in rep_a["json"]["resultats_bruts"]] == ["reussi", "interrompue", "reussi"]
+    assert rep_a["json"]["resultats_bruts"][1]["duree_s"] == pytest.approx(30.0)
+    assert "interrompue" in rep_a["markdown"].lower()
+    assert any("interrompue" in lim.lower() for lim in rep_a["json"]["limites"])
+
+    # --- Cas B : Panne simulée après le retour du Banc, avant l'écriture du résultat ---
+    env_b = _creer_env_etude(
+        tmp_path / "banc_crash",
+        avec_cartouche=True,
+        duree_limite_depot_s=25,
+        plan_etude_json=_plan_etude_exemple(duree_max_min=1),
+    )
+    cfg_b = env_b["config"]
+    horloge_b = SimpleNamespace(t=4000.0)
+    monkeypatch.setattr(mod_etude.time, "monotonic", lambda: horloge_b.t)
+    monkeypatch.setattr(mod_verif.time, "monotonic", lambda: horloge_b.t)
+
+    cmd_b = noyau.commander_etude("Test panne Banc.", "trone", config=cfg_b, lancer_travailleur=False)
+    cmd_b = noyau.executer_etape(cfg_b, cmd_b["id"], Etat.ETUDE_PLAN_EN_COURS, revision_attendue=int(cmd_b["revision"]))
+    cmd_b = noyau.valider_plan_etude(cmd_b["id"], revision=int(cmd_b["revision"]), config=cfg_b, lancer_travailleur=False)
+    cmd_b = noyau.executer_etape(
+        cfg_b,
+        cmd_b["id"],
+        Etat.ETUDE_FABRICATION,
+        revision_attendue=int(cmd_b["revision"]),
+        enchainer_execution=False,
+        lecteur_quotas=_vigie_ok,
+    )
+
+    banc_appels: list[dict[str, Any]] = []
+    panne_b_declenchee = {"fait": False}
+
+    def faux_enclume_b(**kwargs: Any) -> ResultatEnclume:
+        horloge_b.t += min(5.0, float(kwargs["duree_s"]))
+        return ResultatEnclume(code=0, ident="enc-b", dossier=None, sortie="ok", erreur=None)
+
+    def faux_banc_b(**kwargs: Any) -> dict[str, Any]:
+        banc_appels.append(kwargs)
+        delai = float(kwargs.get("delai_s", 25))
+        horloge_b.t += min(4.0, delai)
+        return {"statut": "ok", "verdict": "meilleur", "code": 0, "duree_s": 4.0, "sortie": "p=0.01"}
+
+    def ecrire_panne_apres_banc(*args: Any, **kwargs: Any) -> None:
+        contenu = args[2] if len(args) > 2 else kwargs.get("contenu")
+        if (
+            not panne_b_declenchee["fait"]
+            and isinstance(contenu, dict)
+            and len(contenu.get("comparaisons_banc", [])) == 1
+        ):
+            panne_b_declenchee["fait"] = True
+            raise BailPerdu("Panne simulée après retour Banc, avant sauvegarde")
+        ecrire_orig(*args, **kwargs)
+
+    monkeypatch.setattr(mod_etude, "_ecrire_garde_etude", ecrire_panne_apres_banc)
+    with pytest.raises(BailPerdu):
+        noyau.executer_etape(
+            cfg_b,
+            cmd_b["id"],
+            Etat.ETUDE_EXECUTION,
+            revision_attendue=int(cmd_b["revision"]),
+            lanceur_enclume=faux_enclume_b,
+            lanceur_banc=faux_banc_b,
+        )
+    monkeypatch.setattr(mod_etude, "_ecrire_garde_etude", ecrire_orig)
+    assert len(banc_appels) == 1
+
+    cmd_b_int, _ = transitionner(
+        cfg_b.dossier_commandes,
+        cmd_b["id"],
+        Etat.INTERROMPUE,
+        revision_attendue=int(cmd_b["revision"]),
+        action="bail_expire",
+        mises_a_jour={"etape_interrompue": Etat.ETUDE_EXECUTION.value},
+    )
+    cmd_b_rep = noyau.reprendre(cmd_b["id"], revision=int(cmd_b_int["revision"]), config=cfg_b, lancer_travailleur=False)
+    cmd_b_fin = noyau.executer_etape(
+        cfg_b,
+        cmd_b["id"],
+        Etat.ETUDE_EXECUTION,
+        revision_attendue=int(cmd_b_rep["revision"]),
+        lanceur_enclume=faux_enclume_b,
+        lanceur_banc=faux_banc_b,
+    )
+    assert cmd_b_fin["etat"] == Etat.RAPPORT_PRET.value
+    # Le Banc ne doit jamais avoir été relancé
+    assert len(banc_appels) == 1
+    rep_b = interface.rapport(cfg_b, cmd_b["id"])["donnees"]
+    assert rep_b["json"]["comparaisons_banc"][0]["statut"] == "interrompue"
+    # Temps = 5 + 5 (Enclume) + 25 (délai accordé Banc débité) = 35 s <= 60 s
+    assert rep_b["json"]["temps_consomme_s"] == pytest.approx(35.0)
+    assert rep_b["json"]["temps_consomme_s"] <= 60.0
+    assert "interrompue" in rep_b["markdown"].lower()
+    assert any("banc" in lim.lower() for lim in rep_b["json"]["limites"])
+
+
+def test_reprise_apres_avance_de_branche(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Décisions 4 & 8 : panne après `update-ref` avant écriture de fabrication.json -> réconciliée sans BRANCHE_COURSE."""
+    import atelier.etude as mod_etude
+    from atelier.erreurs import BailPerdu
+
+    env = _creer_env_etude(tmp_path)
+    cfg = env["config"]
+    depot_dir = env["depot_dir"]
+
+    cmd = noyau.commander_etude("Étude reprise après update-ref.", "trone", config=cfg, lancer_travailleur=False)
+    cmd = noyau.executer_etape(cfg, cmd["id"], Etat.ETUDE_PLAN_EN_COURS, revision_attendue=int(cmd["revision"]))
+    cmd = noyau.valider_plan_etude(cmd["id"], revision=int(cmd["revision"]), config=cfg, lancer_travailleur=False)
+    assert cmd["etat"] == Etat.ETUDE_FABRICATION.value
+
+    base_sha = cmd["base_sha"]
+    ecrire_json_orig = mod_etude.ecrire_json_atomique
+    panne_faite = {"oui": False}
+
+    def ecrire_json_panne_apres_update_ref(chemin: Path, donnees: dict[str, Any]) -> None:
+        # Intercepter l'écriture de fabrication.json juste après update-ref (quand intention_avance.json existe)
+        if (
+            not panne_faite["oui"]
+            and chemin.name == "fabrication.json"
+            and (chemin.parent / "intention_avance.json").is_file()
+        ):
+            panne_faite["oui"] = True
+            raise BailPerdu("Panne simulée après update-ref avant écriture de fabrication.json")
+        ecrire_json_orig(chemin, donnees)
+
+    monkeypatch.setattr(mod_etude, "ecrire_json_atomique", ecrire_json_panne_apres_update_ref)
+    with pytest.raises(BailPerdu):
+        noyau.executer_etape(
+            cfg,
+            cmd["id"],
+            Etat.ETUDE_FABRICATION,
+            revision_attendue=int(cmd["revision"]),
+            lecteur_quotas=_vigie_ok,
+        )
+    monkeypatch.setattr(mod_etude, "ecrire_json_atomique", ecrire_json_orig)
+
+    assert panne_faite["oui"] is True
+    # La branche Git a bien avancé au-delà de base_sha, mais fabrication.json n'a pas encore le nouveau SHA
+    sha_branche = resoudre_ref(depot_dir, ref_branche_etude(cmd["id"], "opt-a"))
+    assert sha_branche != base_sha
+    fab_avant = json.loads((cfg.dossier_commandes / cmd["id"] / "etude" / "fabrication.json").read_text(encoding="utf-8"))
+    assert fab_avant["variantes"]["opt-a"]["head_sha"] == base_sha
+    assert (cfg.dossier_commandes / cmd["id"] / "etude" / "intention_avance.json").is_file()
+
+    # Reprise : réconcilie l'intention, ne tombe pas en BRANCHE_COURSE et ne relance pas le dev
+    cmd_int, _ = transitionner(
+        cfg.dossier_commandes,
+        cmd["id"],
+        Etat.INTERROMPUE,
+        revision_attendue=int(cmd["revision"]),
+        action="bail_expire",
+        mises_a_jour={"etape_interrompue": Etat.ETUDE_FABRICATION.value},
+    )
+    cmd_rep = noyau.reprendre(cmd["id"], revision=int(cmd_int["revision"]), config=cfg, lancer_travailleur=False)
+
+    cmd_fin = noyau.executer_etape(
+        cfg,
+        cmd["id"],
+        Etat.ETUDE_FABRICATION,
+        revision_attendue=int(cmd_rep["revision"]),
+        lecteur_quotas=_vigie_ok,
+        lanceur_enclume=lambda **_kw: ResultatEnclume(code=0, ident="enc-ok", dossier=None, sortie="ok", erreur=None),
+    )
+    assert cmd_fin["etat"] == Etat.RAPPORT_PRET.value
+    assert not (cfg.dossier_commandes / cmd["id"] / "etude" / "intention_avance.json").is_file()
+
+    # Le développement n'a été lancé qu'une seule fois (puis la relecture)
+    traces = env["lire_traces_delegue"]()
+    modes = [t["lecture"] for t in traces]
+    assert modes == [False, True]
+
+
+def test_plan_md_montre_tout_ce_qui_sera_execute(tmp_path: Path) -> None:
+    """Décisions 2 & 5 : plan_etude.md montre sans troncature commande exacte, variables, fichiers, consignes, blocs sûrs et JSON relu sur disque."""
+    import hashlib
+
+    valeur_longue = ("A" * 165) + "_SUFFIXE_VISIBLE_FIN_190"
+    consigne_piegee = (
+        "Implémenter la variante avec soin.\n"
+        "```\n## Faux titre dans consigne\n```\n"
+        + ("Detail " * 40)
+        + "FIN_CONSIGNE_COMPLETE"
+    )
+    plan = _plan_etude_exemple(
+        variantes=[
+            {
+                "nom": "opt-a",
+                "consigne": consigne_piegee,
+                "fichiers_autorises": ["src/app.py", "tests/test_app.py"],
+            }
+        ],
+        executions=[
+            {
+                "variante": "reference",
+                "configuration": "long-env",
+                "test": "chaine",
+                "env": {"LONG_VAR": valeur_longue, "AUTRE": "v2"},
+            },
+            {
+                "variante": "opt-a",
+                "configuration": "nu",
+                "test": "chaine",
+                "env": {},
+            },
+        ],
+    )
+    env = _creer_env_etude(
+        tmp_path,
+        plan_etude_json=plan,
+        tests_depot={"chaine": "uv sync --frozen && uv run pytest -q"},
+    )
+    cfg = env["config"]
+    depot = cfg.depots["trone"]
+
+    cmd = noyau.commander_etude("Comparer avec env longue.", "trone", config=cfg, lancer_travailleur=False)
+    cmd = noyau.executer_etape(cfg, cmd["id"], Etat.ETUDE_PLAN_EN_COURS, revision_attendue=int(cmd["revision"]))
+    assert cmd["etat"] == Etat.ETUDE_PLAN_PROPOSE.value
+
+    dossier = cfg.dossier_commandes / cmd["id"]
+    plan_json_bytes = (dossier / "plan_etude.json").read_bytes()
+    sha_disque = f"sha256:{hashlib.sha256(plan_json_bytes).hexdigest()}"
+    plan_md = (dossier / "plan_etude.md").read_text(encoding="utf-8")
+
+    # Commande exacte telle qu'elle partira dans l'Enclume (avec et sans env)
+    cmd_exacte_1 = construire_commande_enclume_etude(
+        depot, "chaine", {"LONG_VAR": valeur_longue, "AUTRE": "v2"}
+    )
+    cmd_exacte_2 = construire_commande_enclume_etude(depot, "chaine", {})
+    assert cmd_exacte_1 in plan_md
+    assert cmd_exacte_2 in plan_md
+
+    # Variables entières non tronquées, fichiers autorisés complets, consigne complète
+    assert valeur_longue in plan_md
+    assert "_SUFFIXE_VISIBLE_FIN_190" in plan_md
+    assert "src/app.py" in plan_md
+    assert "tests/test_app.py" in plan_md
+    assert "FIN_CONSIGNE_COMPLETE" in plan_md
+    # La consigne contient ``` -> sa clôture doit être au moins ````
+    assert "````" in plan_md
+    # Empreinte du JSON sur disque et précision du périmètre du budget 60 min (Enclume + Banc, hors fabrication)
+    assert sha_disque in plan_md
+    assert "enclume" in plan_md.lower() and "banc" in plan_md.lower() and "fabrication" in plan_md.lower()
+
+    # Si plan_etude.json est altéré sur disque AVANT validation, valider_plan_etude doit le refuser
+    plan_tampered = json.loads(plan_json_bytes.decode("utf-8"))
+    plan_tampered["executions"][0]["env"]["LONG_VAR"] = "ALTERE"
+    ecrire_json_atomique(dossier / "plan_etude.json", plan_tampered)
+    with pytest.raises(PlanInvalide):
+        noyau.valider_plan_etude(cmd["id"], revision=int(cmd["revision"]), config=cfg, lancer_travailleur=False)
+
+    # Restaurer les octets exacts et vérifier que la commande exécutée == celle affichée dans plan_etude.md
+    (dossier / "plan_etude.json").write_bytes(plan_json_bytes)
+    cmd_val = noyau.valider_plan_etude(cmd["id"], revision=int(cmd["revision"]), config=cfg, lancer_travailleur=False)
+    assert cmd_val["plan_etude_sha256"] == sha_disque
+
+    commandes_lancees: list[str] = []
+    cmd_fin = noyau.executer_etape(
+        cfg,
+        cmd["id"],
+        Etat.ETUDE_FABRICATION,
+        revision_attendue=int(cmd_val["revision"]),
+        lecteur_quotas=_vigie_ok,
+        lanceur_enclume=lambda **kw: (
+            commandes_lancees.append(str(kw["commande"]))
+            or ResultatEnclume(code=0, ident="enc", dossier=None, sortie="ok", erreur=None)
+        ),
+    )
+    assert cmd_fin["etat"] == Etat.RAPPORT_PRET.value
+    assert commandes_lancees == [cmd_exacte_1, cmd_exacte_2]
+
+
+def test_rapport_md_non_forgeable(tmp_path: Path) -> None:
+    """Décision 6 : verdict, tableau, limites et verdict du Banc sont échappés, bornés et sans caractère de contrôle."""
+    from atelier.erreurs import ErreurArchitecte
+
+    # 1. Rejets à la validation : caractères de contrôle et longueurs excessives
+    for mauvais in (
+        {"verdict": "ok\x00nul", "tableau": [], "limites": []},
+        {"verdict": "ok\x1b[31mrouge", "tableau": [], "limites": []},
+        {"verdict": "V" * 2001, "tableau": [], "limites": []},
+        {"verdict": "ok", "tableau": [{"execution": "a\x07b", "resultat": "ok"}], "limites": []},
+        {"verdict": "ok", "tableau": [{"execution": "a" * 201, "resultat": "ok"}], "limites": []},
+        {"verdict": "ok", "tableau": [{"execution": "a", "resultat": "r" * 501}], "limites": []},
+        {"verdict": "ok", "tableau": [], "limites": ["lim\x7f"]},
+        {"verdict": "ok", "tableau": [], "limites": ["l" * 501]},
+    ):
+        with pytest.raises(ErreurArchitecte):
+            architecte.valider_sortie_rapport_etude(mauvais)
+
+    # 2. Contenus piégés valides rendus sans pouvoir forger la structure de rapport.md
+    rapport_piege = {
+        "verdict": (
+            "Verdict ok |\n"
+            "## Faux verdict injecte\n"
+            "<script>alert(1)</script><img src=x onerror=1>\n"
+            "[cliquer](https://evil.example)\n"
+            "```\n## Hors cloture"
+        ),
+        "tableau": [
+            {
+                "execution": "reference | ## FauxExec",
+                "resultat": "ok |\n## FauxRes <a href='x'>lien</a> [clic](https://evil.example) ```",
+            }
+        ],
+        "limites": [
+            "Limite |\n## FausseLimite <b>html</b> [lien](https://evil.example) ~~~",
+        ],
+    }
+    env = _creer_env_etude(tmp_path, avec_cartouche=True, rapport_etude_json=rapport_piege)
+    cfg = env["config"]
+
+    cmd = noyau.commander_etude("Étude rapport piégé.", "trone", config=cfg, lancer_travailleur=False)
+    cmd = noyau.executer_etape(cfg, cmd["id"], Etat.ETUDE_PLAN_EN_COURS, revision_attendue=int(cmd["revision"]))
+    cmd = noyau.valider_plan_etude(cmd["id"], revision=int(cmd["revision"]), config=cfg, lancer_travailleur=False)
+    cmd_fin = noyau.executer_etape(
+        cfg,
+        cmd["id"],
+        Etat.ETUDE_FABRICATION,
+        revision_attendue=int(cmd["revision"]),
+        lecteur_quotas=_vigie_ok,
+        lanceur_enclume=lambda **_kw: ResultatEnclume(code=0, ident="enc", dossier=None, sortie="ok", erreur=None),
+        lanceur_banc=lambda **_kw: {
+            "statut": "ok",
+            "verdict": "meilleur |\n## FauxBanc <script>x</script> [clic](https://evil.example) ```\x1b[31m",
+            "code": 0,
+            "duree_s": 1.0,
+            "sortie": "p=0.01",
+        },
+    )
+    assert cmd_fin["etat"] == Etat.RAPPORT_PRET.value
+    md = interface.rapport(cfg, cmd["id"])["donnees"]["markdown"]
+
+    # Aucun caractère de contrôle résiduel (hors \n)
+    assert not any((ord(c) < 32 and c != "\n") or 0x7F <= ord(c) <= 0x9F for c in md)
+    # Aucun HTML brut ni lien Markdown non échappé
+    assert "<script>" not in md
+    assert "<img " not in md
+    assert "<a href" not in md
+    assert "<b>html</b>" not in md
+    assert "[cliquer](https://" not in md
+    assert "[clic](https://" not in md
+    assert "[lien](https://" not in md
+
+    # Les seuls titres Markdown (lignes commençant par # hors blocs de code) sont ceux du programme
+    titres_trouves: list[str] = []
+    dans_bloc: str | None = None
+    for ligne in md.splitlines():
+        if dans_bloc is None:
+            m_ouv = re.match(r"^(`{3,})", ligne)
+            if m_ouv:
+                dans_bloc = m_ouv.group(1)
+                continue
+            if ligne.lstrip().startswith("#"):
+                titres_trouves.append(ligne.strip())
+        else:
+            if ligne.strip() == dans_bloc:
+                dans_bloc = None
+    assert dans_bloc is None
+    for faux in ("Faux verdict", "Hors cloture", "FauxExec", "FauxRes", "FausseLimite", "FauxBanc"):
+        assert not any(faux in t for t in titres_trouves), f"Titre forgé détecté : {titres_trouves}"
+
+
+def test_annulation_supprime_les_branches(tmp_path: Path) -> None:
+    """Décision 7 : en échec réessayable les branches restent ; à l'annulation elles sont supprimées et vérifiées."""
+    from atelier.erreurs import ErreurBranche
+
+    # --- Cas A : Échec réessayable (branches conservées) puis annulation (branches supprimées) ---
+    env_a = _creer_env_etude(
+        tmp_path / "echec_puis_abandon",
+        scenario_delegue={"par_mode": {"relecture": {"ok": False, "raison": "panne relecture"}}},
+    )
+    cfg_a = env_a["config"]
+    depot_a = env_a["depot_dir"]
+
+    cmd_a = noyau.commander_etude("Étude en échec puis annulée.", "trone", config=cfg_a, lancer_travailleur=False)
+    cmd_a = noyau.executer_etape(cfg_a, cmd_a["id"], Etat.ETUDE_PLAN_EN_COURS, revision_attendue=int(cmd_a["revision"]))
+    cmd_a = noyau.valider_plan_etude(cmd_a["id"], revision=int(cmd_a["revision"]), config=cfg_a, lancer_travailleur=False)
+    cmd_a_echec = noyau.executer_etape(
+        cfg_a,
+        cmd_a["id"],
+        Etat.ETUDE_FABRICATION,
+        revision_attendue=int(cmd_a["revision"]),
+        lecteur_quotas=_vigie_ok,
+    )
+
+    assert cmd_a_echec["etat"] == Etat.ECHEC.value
+    # En échec réessayable, la branche reste présente !
+    assert lister_branches_etude(depot_a, cmd_a["id"]) == [nom_branche_etude(cmd_a["id"], "opt-a")]
+
+    # L'annulation de cette commande en échec supprime et vérifie la disparition des branches
+    cmd_a_ab = noyau.abandonner(cmd_a["id"], revision=int(cmd_a_echec["revision"]), config=cfg_a)
+    assert cmd_a_ab["etat"] == Etat.ABANDONNEE.value
+    assert lister_branches_etude(depot_a, cmd_a["id"]) == []
+
+    # --- Cas B : Annulation pendant état actif (ANNULATION_DEMANDEE -> ABANDONNEE) supprime les branches ---
+    env_b = _creer_env_etude(tmp_path / "annulation_active")
+    cfg_b = env_b["config"]
+    depot_b = env_b["depot_dir"]
+    cmd_b = noyau.commander_etude("Étude annulée en cours.", "trone", config=cfg_b, lancer_travailleur=False)
+    cmd_b = noyau.executer_etape(cfg_b, cmd_b["id"], Etat.ETUDE_PLAN_EN_COURS, revision_attendue=int(cmd_b["revision"]))
+    cmd_b = noyau.valider_plan_etude(cmd_b["id"], revision=int(cmd_b["revision"]), config=cfg_b, lancer_travailleur=False)
+    cmd_b = noyau.executer_etape(
+        cfg_b,
+        cmd_b["id"],
+        Etat.ETUDE_FABRICATION,
+        revision_attendue=int(cmd_b["revision"]),
+        enchainer_execution=False,
+        lecteur_quotas=_vigie_ok,
+    )
+    assert lister_branches_etude(depot_b, cmd_b["id"]) == [nom_branche_etude(cmd_b["id"], "opt-a")]
+
+    dossier_b = cfg_b.dossier_commandes / cmd_b["id"]
+    bail_b = acquerir_bail(dossier_b, cmd_b["id"], Etat.ETUDE_EXECUTION, duree_s=120)
+    try:
+        cmd_b_dem = noyau.abandonner(cmd_b["id"], revision=int(cmd_b["revision"]), config=cfg_b)
+        assert cmd_b_dem["etat"] == Etat.ANNULATION_DEMANDEE.value
+        # Finalisation par le travailleur (vérifie la suppression avant ABANDONNEE)
+        assert noyau._finaliser_annulation_si_demandee(cfg_b, cmd_b["id"], jeton_bail=bail_b["jeton"]) is True
+    finally:
+        liberer_bail(dossier_b, bail_b["jeton"])
+
+    assert lire_commande(cfg_b.dossier_commandes, cmd_b["id"])["etat"] == Etat.ABANDONNEE.value
+    assert lister_branches_etude(depot_b, cmd_b["id"]) == []
+
+    # --- Cas C : Si la suppression échoue (branche active sur HEAD), l'étude n'est PAS marquée abandonnée ---
+    env_c = _creer_env_etude(
+        tmp_path / "echec_nettoyage",
+        scenario_delegue={"par_mode": {"relecture": {"ok": False, "raison": "panne"}}},
+    )
+    cfg_c = env_c["config"]
+    depot_c = env_c["depot_dir"]
+    cmd_c = noyau.commander_etude("Étude branche cochée.", "trone", config=cfg_c, lancer_travailleur=False)
+    cmd_c = noyau.executer_etape(cfg_c, cmd_c["id"], Etat.ETUDE_PLAN_EN_COURS, revision_attendue=int(cmd_c["revision"]))
+    cmd_c = noyau.valider_plan_etude(cmd_c["id"], revision=int(cmd_c["revision"]), config=cfg_c, lancer_travailleur=False)
+    cmd_c = noyau.executer_etape(
+        cfg_c,
+        cmd_c["id"],
+        Etat.ETUDE_FABRICATION,
+        revision_attendue=int(cmd_c["revision"]),
+        lecteur_quotas=_vigie_ok,
+    )
+    assert cmd_c["etat"] == Etat.ECHEC.value
+    _git(depot_c, "checkout", nom_branche_etude(cmd_c["id"], "opt-a"))
+    with pytest.raises(ErreurBranche) as exc_c:
+        noyau.abandonner(cmd_c["id"], revision=int(cmd_c["revision"]), config=cfg_c)
+    assert exc_c.value.code == "BRANCHE_ACTIVE"
+    assert lire_commande(cfg_c.dossier_commandes, cmd_c["id"])["etat"] == Etat.ECHEC.value
+    _git(depot_c, "checkout", "main")
+    cmd_c_ab = noyau.abandonner(cmd_c["id"], revision=int(cmd_c["revision"]), config=cfg_c)
+    assert cmd_c_ab["etat"] == Etat.ABANDONNEE.value
+    assert lister_branches_etude(depot_c, cmd_c["id"]) == []

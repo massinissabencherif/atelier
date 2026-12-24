@@ -18,11 +18,12 @@ Une étude suit un cycle strict :
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
+import os
 import re
 import secrets
-import shlex
 import threading
 import time
 from collections.abc import Callable
@@ -39,9 +40,12 @@ from atelier.architecte import (
 from atelier.branches import (
     avancer_branche_etude,
     creer_branche_etude,
+    fichiers_modifies_et_modes,
     nom_branche_etude,
     ref_branche_etude,
     resoudre_ref,
+    verifier_descendance,
+    verifier_fichiers_autorises,
 )
 from atelier.config import Config, DepotDeclare, verifier_depot_pour_execution
 from atelier.erreurs import (
@@ -64,13 +68,21 @@ from atelier.quotas import AUTRE_AGENT, choisir_agent_selon_quotas
 from atelier.stockage import (
     _lire_commande_sans_verrou,
     _verifier_bail_verrouille,
+    ecrire_json_atomique,
     ecrire_resultat_sous_verrou,
     horodatage_iso,
     verrou_commande,
 )
-from atelier.verification import executer_banc, executer_enclume, tronquer_sortie
+from atelier.verification import (
+    MAX_LONGUEUR_VERDICT_BANC,
+    construire_commande_enclume,
+    executer_banc,
+    executer_enclume,
+    tronquer_sortie,
+)
 
 SCHEMA_FABRICATION_ETUDE_VERSION = 1
+SCHEMA_INTENTION_AVANCE_ETUDE_VERSION = 1
 SCHEMA_EXECUTIONS_ETUDE_VERSION = 1
 SCHEMA_RAPPORT_ETUDE_VERSION = 1
 
@@ -425,22 +437,14 @@ def construire_commande_enclume_etude(
     nom_test: str,
     env_vars: dict[str, str],
 ) -> str:
-    """Construit la commande d'exécution Enclume : `env K1=<shlex.quote(v1)> ... <test>` (avec `cd` si voisins)."""
+    """Construit la commande d'exécution Enclume via la fonction commune `construire_commande_enclume`."""
     if nom_test not in depot.tests:
         raise PlanInvalide(
             f"Test non déclaré pour {depot.nom!r} : {nom_test!r}",
             details={"depot": depot.nom, "test": nom_test},
         )
     env_valide = valider_env_etude(env_vars, index_execution=0)
-    cmd_test = depot.tests[nom_test]
-    if env_valide:
-        affectations = " ".join(f"{k}={shlex.quote(v)}" for k, v in sorted(env_valide.items()))
-        cmd_base = f"env {affectations} {cmd_test}"
-    else:
-        cmd_base = cmd_test
-    if depot.voisins:
-        return f"cd {shlex.quote(depot.nom)} && {cmd_base}"
-    return cmd_base
+    return construire_commande_enclume(depot, nom_test, env_valide)
 
 
 def etiquette_execution(execution: dict[str, Any]) -> str:
@@ -537,12 +541,56 @@ def verifier_plan_etude_valide_et_fige(
     return plan_valide, sha_attendu, base_sha
 
 
-def _echapper_cellule_md(texte: str, *, max_len: int = 160) -> str:
-    propre = " ".join(texte.replace("\r", " ").replace("\n", " ").split())
-    propre = propre.replace("|", "\\|").replace("`", "'")
-    if len(propre) > max_len:
-        return propre[: max_len - 1].rstrip() + "…"
+_SCHEMAS_URL_RE = re.compile(r"(?i)(https?|ftp|file|javascript|data):")
+
+
+def _retirer_controles(texte: str, *, garder_retour_ligne: bool) -> str:
+    if garder_retour_ligne:
+        norm = texte.replace("\r\n", "\n").replace("\r", "\n").replace("\t", " ")
+        return "".join(
+            c for c in norm if not ((ord(c) < 32 and c != "\n") or 0x7F <= ord(c) <= 0x9F)
+        )
+    norm = texte.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    net = "".join(c for c in norm if not (ord(c) < 32 or 0x7F <= ord(c) <= 0x9F))
+    return " ".join(net.split())
+
+
+def _echapper_texte_markdown(texte: str, *, multiligne: bool = False) -> str:
+    """Échappe un texte arbitraire afin qu'il ne puisse forger aucune structure Markdown ni HTML."""
+    propre = _retirer_controles(texte, garder_retour_ligne=multiligne)
+    propre = propre.replace("\\", "\\\\")
+    propre = propre.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    for car in ("`", "~", "|", "[", "]", "#"):
+        propre = propre.replace(car, f"\\{car}")
+    propre = _SCHEMAS_URL_RE.sub(r"\1\\:", propre)
+
+    if multiligne:
+        lignes_ech: list[str] = []
+        for ligne in propre.split("\n"):
+            l_net = re.sub(r"^(\s*)([-*+=])", r"\1\\\2", ligne)
+            l_net = re.sub(r"^(\s*\d+)\.", r"\1\\.", l_net)
+            lignes_ech.append(l_net)
+        return "\n".join(lignes_ech)
+
+    propre = re.sub(r"^(\s*)([-*+=])", r"\1\\\2", propre)
+    propre = re.sub(r"^(\s*\d+)\.", r"\1\\.", propre)
     return propre
+
+
+def _echapper_cellule_md(texte: str, *, max_len: int = 160) -> str:
+    propre = _retirer_controles(texte, garder_retour_ligne=False)
+    if len(propre) > max_len:
+        propre = propre[: max_len - 1].rstrip() + "…"
+    return _echapper_texte_markdown(propre, multiligne=False)
+
+
+def _nettoyer_verdict_banc_rapport(verdict: Any) -> str | None:
+    if verdict is None:
+        return None
+    propre = _retirer_controles(str(verdict), garder_retour_ligne=False)
+    if not propre:
+        return None
+    return propre[:MAX_LONGUEUR_VERDICT_BANC]
 
 
 def _cloture_backticks_sure(texte: str) -> str:
@@ -554,41 +602,68 @@ def _cloture_backticks_sure(texte: str) -> str:
     return "`" * max(3, plus_long + 1)
 
 
+def _bloc_texte_sur(texte: str, langage: str = "text") -> list[str]:
+    """Place un texte complet dans un bloc clôturé dont la clôture ne peut pas être fermée par son contenu."""
+    corps = _retirer_controles(texte, garder_retour_ligne=True)
+    cloture = _cloture_backticks_sure(corps)
+    return [f"{cloture}{langage}", corps, cloture]
+
+
 def rendre_plan_etude_markdown(
     plan_etude: dict[str, Any],
     *,
     commande_id: str,
     depot: DepotDeclare,
     question: str,
+    empreinte_plan: str | None = None,
 ) -> str:
-    """Rend `plan_etude.md` lisible par Massi avant validation."""
+    """Rend `plan_etude.md` complet et sans troncature avant validation par Massi."""
     lignes: list[str] = [
         "# Plan d'étude proposé",
         "",
         f"- **Commande** : `{commande_id}`",
         f"- **Dépôt** : `{depot.nom}`",
-        f"- **Question** : {question}",
-        f"- **Critère de jugement** : {plan_etude['critere']}",
-        f"- **Durée maximale** : {plan_etude['duree_max_min']} min (plafond dur : {DUREE_MAX_ETUDE_MIN} min)",
-        f"- **Nombre d'exécutions** : {len(plan_etude['executions'])} (plafond dur : {MAX_EXECUTIONS_ETUDE})",
-        "",
-        "## Variantes à fabriquer",
-        "",
     ]
+    if empreinte_plan:
+        lignes.append(f"- **Empreinte du JSON (`plan_etude.json`)** : `{empreinte_plan}`")
+    lignes.extend(
+        [
+            f"- **Durée maximale (Enclume + Banc)** : {plan_etude['duree_max_min']} min "
+            f"(plafond dur : {DUREE_MAX_ETUDE_MIN} min ; couvre les exécutions dans l'Enclume et "
+            "les comparaisons au Banc, hors fabrication et relecture des variantes qui ont leurs propres délais)",
+            f"- **Nombre d'exécutions** : {len(plan_etude['executions'])} (plafond dur : {MAX_EXECUTIONS_ETUDE})",
+            "",
+            "## Question",
+            "",
+            *_bloc_texte_sur(question, "text"),
+            "",
+            "## Critère de jugement",
+            "",
+            *_bloc_texte_sur(str(plan_etude["critere"]), "text"),
+            "",
+            "## Variantes à fabriquer",
+            "",
+        ]
+    )
     variantes = plan_etude.get("variantes") or []
     if not variantes:
         lignes.append("_Aucune variante à fabriquer : toutes les exécutions portent sur la référence._")
         lignes.append("")
     else:
         for var in variantes:
-            fichiers = ", ".join(f"`{f}`" for f in var["fichiers_autorises"])
             lignes.extend(
                 [
                     f"### `{var['nom']}`",
                     "",
                     f"- **Branche temporaire** : `etude/{commande_id}/{var['nom']}` (jamais fusionnée ni poussée)",
-                    f"- **Fichiers autorisés** : {fichiers}",
-                    f"- **Consigne** : {var['consigne']}",
+                    "",
+                    "**Fichiers autorisés (complets) :**",
+                    "",
+                    *_bloc_texte_sur("\n".join(var["fichiers_autorises"]), "text"),
+                    "",
+                    "**Consigne complète :**",
+                    "",
+                    *_bloc_texte_sur(str(var["consigne"]), "text"),
                     "",
                 ]
             )
@@ -597,26 +672,43 @@ def rendre_plan_etude_markdown(
         [
             "## Exécutions prévues",
             "",
-            "| # | Variante | Configuration | Test | Environnement |",
-            "| --- | --- | --- | --- | --- |",
         ]
     )
     for idx, ex in enumerate(plan_etude["executions"], start=1):
-        env_txt = (
-            ", ".join(f"{k}={v}" for k, v in sorted(ex["env"].items())) if ex["env"] else "—"
+        cmd_exacte = construire_commande_enclume_etude(depot, ex["test"], ex["env"])
+        lignes.extend(
+            [
+                f"### Exécution #{idx} — `{ex['variante']}` / `{ex['configuration']}` / `{ex['test']}`",
+                "",
+                f"- **Variante** : `{ex['variante']}`",
+                f"- **Configuration** : `{ex['configuration']}`",
+                f"- **Test déclaré** : `{ex['test']}`",
+                "",
+                "**Commande exacte telle qu'elle partira dans l'Enclume :**",
+                "",
+                *_bloc_texte_sur(cmd_exacte, "sh"),
+                "",
+            ]
         )
-        lignes.append(
-            f"| {idx} | `{ex['variante']}` | `{ex['configuration']}` | `{ex['test']}` | "
-            f"{_echapper_cellule_md(env_txt, max_len=120)} |"
-        )
-    lignes.append("")
+        if ex["env"]:
+            env_complet = "\n".join(f"{k}={v}" for k, v in sorted(ex["env"].items()))
+            lignes.extend(
+                [
+                    "**Variables d'environnement (complètes) :**",
+                    "",
+                    *_bloc_texte_sur(env_complet, "text"),
+                    "",
+                ]
+            )
+        else:
+            lignes.extend(["- **Variables d'environnement** : aucune", ""])
 
     if depot.cartouche and _plan_compare_variante_a_reference(plan_etude):
         lignes.extend(
             [
                 "## Comparaison au Banc",
                 "",
-                f"- Cartouche déclarée : `{depot.cartouche}` (verdict statistique joint pour chaque variante comparée à la référence).",
+                f"- Cartouche déclarée : `{depot.cartouche}` (verdict statistique joint pour chaque variante comparée à la référence ; inclus dans le budget de {plan_etude['duree_max_min']} min).",
                 "",
             ]
         )
@@ -635,11 +727,15 @@ def executer_planification_etude(
     commande_id: str,
     commande: dict[str, Any],
     depot: DepotDeclare,
+    revision_attendue: int | None = None,
+    jeton_bail: str | None = None,
     evenement_arret: threading.Event | None = None,
-) -> tuple[dict[str, Any], str]:
-    """Appelle l'architecte confiné pour produire `(plan_etude_json, plan_etude_md)`."""
+) -> tuple[dict[str, Any], str, bytes, str]:
+    """Appelle l'architecte confiné, écrit le JSON sur disque, le relit et rend `plan_etude.md` depuis ces octets exacts."""
     dossier = Path(config.dossier_commandes) / commande_id
-    question = valider_question_etude(commande.get("question") or (dossier / "demande.md").read_text(encoding="utf-8"))
+    question = valider_question_etude(
+        commande.get("question") or (dossier / "demande.md").read_text(encoding="utf-8")
+    )
     remarques = list(commande.get("remarques", []))
     plan_prec_path = dossier / "plan_etude.json"
     plan_precedent: dict[str, Any] | None = None
@@ -660,13 +756,36 @@ def executer_planification_etude(
         plan_precedent=plan_precedent,
         evenement_arret=evenement_arret,
     )
+    # Écrire le JSON sur disque puis le relire exactement tel qu'il sera figé à la validation
+    if revision_attendue is not None:
+        _ecrire_garde_etude(
+            dossier,
+            plan_prec_path,
+            plan_valide,
+            commande_id=commande_id,
+            etat_attendu=Etat.ETUDE_PLAN_EN_COURS,
+            jeton_bail=jeton_bail,
+            revision_attendue=revision_attendue,
+            evenement_arret=evenement_arret,
+        )
+    else:
+        ecrire_json_atomique(plan_prec_path, plan_valide)
+
+    brut_bytes = plan_prec_path.read_bytes()
+    sha_plan = f"sha256:{hashlib.sha256(brut_bytes).hexdigest()}"
+    plan_relu = valider_plan_etude(
+        json.loads(brut_bytes.decode("utf-8")),
+        config,
+        depot_attendu=depot.nom,
+    )
     plan_md = rendre_plan_etude_markdown(
-        plan_valide,
+        plan_relu,
         commande_id=commande_id,
         depot=depot,
         question=question,
+        empreinte_plan=sha_plan,
     )
-    return plan_valide, plan_md
+    return plan_relu, plan_md, brut_bytes, sha_plan
 
 
 def _ecrire_garde_etude(
@@ -800,7 +919,20 @@ def _creer_branche_etude_sous_verrou(
         return creer_branche_etude(depot.chemin, commande_id, variante, base_sha=base_sha)
 
 
-def _avancer_branche_etude_sous_verrou(
+def _supprimer_intention_avance_etude(chemin: Path) -> None:
+    """Supprime durablement un fichier d'intention d'avance achevé."""
+    chemin.unlink(missing_ok=True)
+    try:
+        fd = os.open(chemin.parent, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _avancer_et_sauvegarder_branche_etude_sous_verrou(
     *,
     dossier: Path,
     depot: DepotDeclare,
@@ -809,10 +941,13 @@ def _avancer_branche_etude_sous_verrou(
     ancien_sha_attendu: str,
     nouvelle_ref: str | None,
     fichiers_autorises: list[str],
+    chemin_fab: Path,
+    mutateur_etat: Callable[[tuple[str, ...], str], dict[str, Any]],
     jeton_bail: str | None,
     revision_attendue: int,
     evenement_arret: threading.Event | None,
-) -> tuple[str, tuple[str, ...]]:
+) -> tuple[str, tuple[str, ...], dict[str, Any]]:
+    """Persiste l'intention d'avance avant `update-ref`, avance en CAS puis sauvegarde `fabrication.json`."""
     if evenement_arret is not None and evenement_arret.is_set():
         raise BailPerdu(
             f"Bail perdu avant avance de branche d'étude pour {commande_id}",
@@ -832,15 +967,155 @@ def _avancer_branche_etude_sous_verrou(
                 f"État modifié pendant la fabrication d'étude de {commande_id} ({cmd['etat']!r})",
                 details={"commande_id": commande_id, "etat_actuel": cmd["etat"]},
             )
+
+        if nouvelle_ref is None:
+            nouveau_sha_prepare = ancien_sha_attendu
+            fichiers_prepares: tuple[str, ...] = ()
+        else:
+            nouveau_sha_prepare = resoudre_ref(depot.chemin, nouvelle_ref)
+            verifier_descendance(depot.chemin, ancien_sha_attendu, nouveau_sha_prepare)
+            modifies, liens = fichiers_modifies_et_modes(
+                depot.chemin, ancien_sha_attendu, nouveau_sha_prepare
+            )
+            verifier_fichiers_autorises(
+                modifies,
+                fichiers_autorises,
+                liens_symboliques=liens,
+            )
+            fichiers_prepares = tuple(modifies)
+
+        etat_fab_apres = mutateur_etat(fichiers_prepares, nouveau_sha_prepare)
+        chemin_intention = chemin_fab.with_name("intention_avance.json")
+        ecrire_json_atomique(
+            chemin_intention,
+            {
+                "schema_version": SCHEMA_INTENTION_AVANCE_ETUDE_VERSION,
+                "commande_id": commande_id,
+                "variante": variante,
+                "branche": nom_branche_etude(commande_id, variante),
+                "ancien_sha_attendu": ancien_sha_attendu,
+                "nouveau_sha_attendu": nouveau_sha_prepare,
+                "etat_fabrication_apres": etat_fab_apres,
+            },
+        )
+
         avance = avancer_branche_etude(
             depot.chemin,
             commande_id,
             variante,
             ancien_sha_attendu=ancien_sha_attendu,
-            nouvelle_ref=nouvelle_ref,
+            nouvelle_ref=nouveau_sha_prepare if nouvelle_ref is not None else None,
             fichiers_autorises=fichiers_autorises,
         )
-        return avance.nouveau_sha, avance.fichiers_modifies
+        ecrire_json_atomique(chemin_fab, etat_fab_apres)
+        _supprimer_intention_avance_etude(chemin_intention)
+        return avance.nouveau_sha, avance.fichiers_modifies, etat_fab_apres
+
+
+def _recuperer_intention_avance_etude_sous_verrou(
+    *,
+    dossier: Path,
+    depot: DepotDeclare,
+    commande_id: str,
+    chemin_fab: Path,
+    etat_fab: dict[str, Any],
+    jeton_bail: str | None,
+    revision_attendue: int,
+) -> dict[str, Any]:
+    """Réconcilie une intention d'avance d'étude après un plantage autour de `update-ref`."""
+    chemin_intention = chemin_fab.with_name("intention_avance.json")
+    if not chemin_intention.is_file():
+        return etat_fab
+
+    with verrou_commande(dossier):
+        if jeton_bail is not None:
+            _verifier_bail_verrouille(dossier, commande_id, jeton_bail)
+        cmd = _lire_commande_sans_verrou(dossier, commande_id)
+        if int(cmd["revision"]) != revision_attendue:
+            raise RevisionPerimee(
+                f"Révision périmée pour {commande_id} : attendue {revision_attendue}, actuelle {cmd['revision']}",
+                details={"commande_id": commande_id},
+            )
+        if cmd["etat"] != Etat.ETUDE_FABRICATION.value:
+            raise BailPerdu(
+                f"État modifié pendant la reprise de fabrication d'étude {commande_id} ({cmd['etat']!r})",
+                details={"commande_id": commande_id, "etat_actuel": cmd["etat"]},
+            )
+
+        try:
+            intention = json.loads(chemin_intention.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ErreurBranche(
+                f"Journal d'intention d'avance d'étude illisible pour {commande_id} : {exc}",
+                code="BRANCHE_COURSE",
+                details={"intention": str(chemin_intention)},
+            ) from exc
+
+        variante = intention.get("variante") if isinstance(intention, dict) else None
+        ancien = intention.get("ancien_sha_attendu") if isinstance(intention, dict) else None
+        nouveau = intention.get("nouveau_sha_attendu") if isinstance(intention, dict) else None
+        etat_apres = intention.get("etat_fabrication_apres") if isinstance(intention, dict) else None
+
+        vars_courantes = etat_fab.get("variantes") if isinstance(etat_fab.get("variantes"), dict) else {}
+        vars_apres = etat_apres.get("variantes") if isinstance(etat_apres, dict) and isinstance(etat_apres.get("variantes"), dict) else {}
+        var_courante = vars_courantes.get(variante) if isinstance(variante, str) else None
+        var_apres = vars_apres.get(variante) if isinstance(variante, str) else None
+
+        checkpoint_avant = isinstance(var_courante, dict) and var_courante.get("head_sha") == ancien
+        checkpoint_apres = etat_fab == etat_apres
+        valide = (
+            isinstance(intention, dict)
+            and intention.get("schema_version") == SCHEMA_INTENTION_AVANCE_ETUDE_VERSION
+            and intention.get("commande_id") == commande_id
+            and isinstance(variante, str)
+            and bool(variante)
+            and intention.get("branche") == nom_branche_etude(commande_id, variante)
+            and isinstance(ancien, str)
+            and isinstance(nouveau, str)
+            and isinstance(etat_apres, dict)
+            and etat_apres.get("plan_etude_sha256") == etat_fab.get("plan_etude_sha256")
+            and etat_apres.get("base_sha") == etat_fab.get("base_sha")
+            and isinstance(var_apres, dict)
+            and var_apres.get("head_sha") == nouveau
+            and (checkpoint_avant or checkpoint_apres)
+        )
+        if not valide:
+            raise ErreurBranche(
+                f"Journal d'intention d'avance d'étude incohérent pour {commande_id}",
+                code="BRANCHE_COURSE",
+                details={"intention": str(chemin_intention)},
+            )
+
+        branche_nom = nom_branche_etude(commande_id, variante)
+        sha_actuel = resoudre_ref(depot.chemin, ref_branche_etude(commande_id, variante))
+        if checkpoint_apres:
+            if sha_actuel != nouveau:
+                raise ErreurBranche(
+                    f"Course détectée sur {branche_nom} après checkpoint : "
+                    f"attendu {nouveau[:12]}, actuel {sha_actuel[:12]}",
+                    code="BRANCHE_COURSE",
+                    details={"branche": branche_nom, "nouveau_sha_attendu": nouveau, "sha_actuel": sha_actuel},
+                )
+            _supprimer_intention_avance_etude(chemin_intention)
+            return etat_fab
+        if sha_actuel == nouveau:
+            ecrire_json_atomique(chemin_fab, etat_apres)
+            _supprimer_intention_avance_etude(chemin_intention)
+            return etat_apres
+        if sha_actuel == ancien:
+            _supprimer_intention_avance_etude(chemin_intention)
+            return etat_fab
+        raise ErreurBranche(
+            f"Course détectée sur {branche_nom} pendant la reprise : "
+            f"attendu {ancien[:12]} ou {nouveau[:12]}, actuel {sha_actuel[:12]}",
+            code="BRANCHE_COURSE",
+            details={
+                "branche": branche_nom,
+                "ancien_sha_attendu": ancien,
+                "nouveau_sha_attendu": nouveau,
+                "sha_actuel": sha_actuel,
+            },
+        )
 
 
 def _ajouter_jetons_etude(etat_fab: dict[str, Any], agent: str, jetons: Any) -> int:
@@ -881,6 +1156,23 @@ def executer_fabrication_etude(
                 statut="echec",
                 motif="État de fabrication d'étude incohérent avec le plan validé ou base_sha",
                 code_erreur="PLAN_ETUDE_MODIFIE",
+            )
+        try:
+            etat_fab = _recuperer_intention_avance_etude_sous_verrou(
+                dossier=dossier,
+                depot=depot,
+                commande_id=commande_id,
+                chemin_fab=chemin_fab,
+                etat_fab=etat_fab,
+                jeton_bail=jeton_bail,
+                revision_attendue=revision_attendue,
+            )
+        except ErreurBranche as exc:
+            return ResultatFabricationEtude(
+                statut="echec",
+                motif=exc.message,
+                code_erreur=exc.code,
+                etat_fabrication=etat_fab,
             )
     else:
         etat_fab = {
@@ -1056,8 +1348,31 @@ def executer_fabrication_etude(
             branche_agent = res_dev.get("branche")
             if branche_agent is not None and not isinstance(branche_agent, str):
                 branche_agent = None
+
+            def _appliquer_dev(
+                fichiers_mod_prep: tuple[str, ...], nouveau_sha_prep: str
+            ) -> dict[str, Any]:
+                copie = copy.deepcopy(etat_fab)
+                var_c = copie["variantes"][nom]
+                var_c["head_sha"] = nouveau_sha_prep
+                var_c["developpement"] = {
+                    "agent_prevu": "antigravity",
+                    "agent_effectif": agent_dev,
+                    "bascule_quota": dec_dev.bascule,
+                    "motif_quota": dec_dev.motif,
+                    "titre": titre_dev,
+                    "depuis_sha": depuis_sha,
+                    "nouveau_sha": nouveau_sha_prep,
+                    "branche_agent": branche_agent,
+                    "fichiers_modifies": list(fichiers_mod_prep),
+                    "duree_s": float(res_dev.get("duree_s", duree_dev)),
+                    "jetons": jetons_dev,
+                    "rapport": str(chemin_rep_dev),
+                }
+                return copie
+
             try:
-                nouveau_sha, fichiers_mod = _avancer_branche_etude_sous_verrou(
+                _nouveau_sha, _fichiers_mod, etat_fab = _avancer_et_sauvegarder_branche_etude_sous_verrou(
                     dossier=dossier,
                     depot=depot,
                     commande_id=commande_id,
@@ -1065,6 +1380,8 @@ def executer_fabrication_etude(
                     ancien_sha_attendu=depuis_sha,
                     nouvelle_ref=branche_agent,
                     fichiers_autorises=list(var["fichiers_autorises"]),
+                    chemin_fab=chemin_fab,
+                    mutateur_etat=_appliquer_dev,
                     jeton_bail=jeton_bail,
                     revision_attendue=revision_attendue,
                     evenement_arret=evenement_arret,
@@ -1080,23 +1397,7 @@ def executer_fabrication_etude(
                     code_erreur=exc.code,
                     etat_fabrication=etat_fab,
                 )
-
-            etat_var["head_sha"] = nouveau_sha
-            etat_var["developpement"] = {
-                "agent_prevu": "antigravity",
-                "agent_effectif": agent_dev,
-                "bascule_quota": dec_dev.bascule,
-                "motif_quota": dec_dev.motif,
-                "titre": titre_dev,
-                "depuis_sha": depuis_sha,
-                "nouveau_sha": nouveau_sha,
-                "branche_agent": branche_agent,
-                "fichiers_modifies": list(fichiers_mod),
-                "duree_s": float(res_dev.get("duree_s", duree_dev)),
-                "jetons": jetons_dev,
-                "rapport": str(chemin_rep_dev),
-            }
-            _sauvegarder_fab()
+            etat_var = etat_fab["variantes"][nom]
 
         # Étape B : Relecture croisée de la variante
         if etat_var.get("relecture") is None:
@@ -1287,8 +1588,31 @@ def executer_fabrication_etude(
             branche_corr = res_corr.get("branche")
             if branche_corr is not None and not isinstance(branche_corr, str):
                 branche_corr = None
+
+            def _appliquer_corr(
+                fichiers_mod_prep: tuple[str, ...], nouveau_sha_prep: str
+            ) -> dict[str, Any]:
+                copie = copy.deepcopy(etat_fab)
+                var_c = copie["variantes"][nom]
+                var_c["head_sha"] = nouveau_sha_prep
+                var_c["correction"] = {
+                    "agent_prevu": agent_corr_prevu,
+                    "agent_effectif": agent_corr,
+                    "bascule_quota": dec_corr.bascule,
+                    "motif_quota": dec_corr.motif,
+                    "titre": titre_corr,
+                    "depuis_sha": depuis_sha_corr,
+                    "nouveau_sha": nouveau_sha_prep,
+                    "branche_agent": branche_corr,
+                    "fichiers_modifies": list(fichiers_mod_prep),
+                    "duree_s": float(res_corr.get("duree_s", duree_corr)),
+                    "jetons": jetons_corr,
+                    "rapport": str(chemin_rep_corr),
+                }
+                return copie
+
             try:
-                nouveau_sha_c, fichiers_mod_c = _avancer_branche_etude_sous_verrou(
+                _nouveau_sha_c, _fichiers_mod_c, etat_fab = _avancer_et_sauvegarder_branche_etude_sous_verrou(
                     dossier=dossier,
                     depot=depot,
                     commande_id=commande_id,
@@ -1296,6 +1620,8 @@ def executer_fabrication_etude(
                     ancien_sha_attendu=depuis_sha_corr,
                     nouvelle_ref=branche_corr,
                     fichiers_autorises=list(var["fichiers_autorises"]),
+                    chemin_fab=chemin_fab,
+                    mutateur_etat=_appliquer_corr,
                     jeton_bail=jeton_bail,
                     revision_attendue=revision_attendue,
                     evenement_arret=evenement_arret,
@@ -1311,23 +1637,7 @@ def executer_fabrication_etude(
                     code_erreur=exc.code,
                     etat_fabrication=etat_fab,
                 )
-
-            etat_var["head_sha"] = nouveau_sha_c
-            etat_var["correction"] = {
-                "agent_prevu": agent_corr_prevu,
-                "agent_effectif": agent_corr,
-                "bascule_quota": dec_corr.bascule,
-                "motif_quota": dec_corr.motif,
-                "titre": titre_corr,
-                "depuis_sha": depuis_sha_corr,
-                "nouveau_sha": nouveau_sha_c,
-                "branche_agent": branche_corr,
-                "fichiers_modifies": list(fichiers_mod_c),
-                "duree_s": float(res_corr.get("duree_s", duree_corr)),
-                "jetons": jetons_corr,
-                "rapport": str(chemin_rep_corr),
-            }
-            _sauvegarder_fab()
+            etat_var = etat_fab["variantes"][nom]
 
         etat_var["statut"] = "terminee"
         _sauvegarder_fab()
@@ -1473,6 +1783,7 @@ def executer_executions_etude(
             "temps_consomme_s": 0.0,
             "arret_plafond": None,
             "motif_arret_plafond": None,
+            "mission_en_cours": None,
             "resultats": [],
             "comparaisons_banc": [],
         }
@@ -1498,6 +1809,86 @@ def executer_executions_etude(
             revision_attendue=revision_attendue,
             evenement_arret=evenement_arret,
         )
+
+    # Réconcilier une éventuelle mission Enclume ou Banc interrompue avant sauvegarde :
+    # elle compte pour une exécution (Enclume) et pour tout le délai accordé, prend le statut
+    # `interrompue`, et n'est jamais relancée.
+    mission_en_cours = etat_exec.get("mission_en_cours")
+    if mission_en_cours is not None:
+        if not isinstance(mission_en_cours, dict) or mission_en_cours.get("type") not in ("enclume", "banc"):
+            return ResultatExecutionEtude(
+                statut="echec",
+                motif="Intention de mission en cours corrompue dans etude/executions.json",
+                code_erreur="ETAT_EXECUTION_CORROMPU",
+                executions_etat=etat_exec,
+            )
+        delai_accorde = max(0.0, float(mission_en_cours.get("delai_accorde_s", 0.0)))
+        if mission_en_cours["type"] == "enclume":
+            idx_m = int(mission_en_cours["index"])
+            indices_deja = {int(r["index"]) for r in etat_exec.get("resultats", [])}
+            if idx_m not in indices_deja:
+                etat_exec["nb_executions_effectuees"] = int(etat_exec["nb_executions_effectuees"]) + 1
+                etat_exec["temps_consomme_s"] = round(
+                    float(etat_exec["temps_consomme_s"]) + delai_accorde, 3
+                )
+                etat_exec["resultats"].append(
+                    {
+                        "index": idx_m,
+                        "execution": str(mission_en_cours.get("execution", "")),
+                        "variante": str(mission_en_cours.get("variante", "")),
+                        "configuration": str(mission_en_cours.get("configuration", "")),
+                        "test": str(mission_en_cours.get("test", "")),
+                        "env": dict(mission_en_cours.get("env") or {}),
+                        "ref_source": mission_en_cours.get("ref_source"),
+                        "sha_execute": mission_en_cours.get("sha_execute"),
+                        "statut": "interrompue",
+                        "reussi": False,
+                        "code": None,
+                        "duree_s": delai_accorde,
+                        "commande": mission_en_cours.get("commande"),
+                        "sortie": "",
+                        "sortie_tronquee": False,
+                        "ident_enclume": None,
+                        "erreur": (
+                            "Mission Enclume interrompue avant enregistrement du résultat "
+                            f"(délai accordé de {delai_accorde} s débité, non relancée)"
+                        ),
+                        "motif_non_faite": None,
+                        "heure_debut": mission_en_cours.get("heure"),
+                        "delai_accorde_s": delai_accorde,
+                    }
+                )
+        else:
+            var_m = str(mission_en_cours.get("variante", ""))
+            vars_deja = {str(c["variante"]) for c in etat_exec.get("comparaisons_banc", [])}
+            if var_m and var_m not in vars_deja:
+                etat_exec["temps_consomme_s"] = round(
+                    float(etat_exec["temps_consomme_s"]) + delai_accorde, 3
+                )
+                etat_exec["comparaisons_banc"].append(
+                    {
+                        "index": int(mission_en_cours.get("index", 1)),
+                        "variante": var_m,
+                        "ref_champion": mission_en_cours.get("ref_champion"),
+                        "ref_candidat": mission_en_cours.get("ref_candidat"),
+                        "sha_candidat": mission_en_cours.get("sha_candidat"),
+                        "statut": "interrompue",
+                        "cartouche": mission_en_cours.get("cartouche"),
+                        "verdict": None,
+                        "code": None,
+                        "duree_s": delai_accorde,
+                        "sortie": "",
+                        "sortie_tronquee": False,
+                        "erreur": (
+                            "Mission Banc interrompue avant enregistrement du résultat "
+                            f"(délai accordé de {delai_accorde} s débité, non relancée)"
+                        ),
+                        "heure_debut": mission_en_cours.get("heure"),
+                        "delai_accorde_s": delai_accorde,
+                    }
+                )
+        etat_exec["mission_en_cours"] = None
+        _sauvegarder_exec()
 
     indices_enregistres = {int(r["index"]) for r in etat_exec.get("resultats", [])}
 
@@ -1567,6 +1958,25 @@ def executer_executions_etude(
             )
 
         duree_exec_max_s = max(1, min(depot.limites.duree_s, int(temps_restant_s)))
+        commande_prevue = construire_commande_enclume_etude(depot, ex["test"], ex["env"])
+        # Persister l'intention `en_cours` AVANT le lancement de la mission Enclume
+        etat_exec["mission_en_cours"] = {
+            "statut": "en_cours",
+            "type": "enclume",
+            "index": idx,
+            "execution": etiquette_execution(ex),
+            "variante": var_nom,
+            "configuration": ex["configuration"],
+            "test": ex["test"],
+            "env": dict(ex["env"]),
+            "ref_source": ref_source,
+            "sha_execute": sha_attendu,
+            "commande": commande_prevue,
+            "heure": horodatage_iso(),
+            "delai_accorde_s": duree_exec_max_s,
+        }
+        _sauvegarder_exec()
+
         debut_exec = time.monotonic()
         res_enc = executer_enclume(
             commande_id=commande_id,
@@ -1588,6 +1998,7 @@ def executer_executions_etude(
             str(res_enc.get("sortie", "") or ""),
             limite=TAILLE_SORTIE_ETUDE_MAX,
         )
+        etat_exec["mission_en_cours"] = None
         etat_exec["nb_executions_effectuees"] = nb_faites + 1
         etat_exec["temps_consomme_s"] = round(temps_consomme_s + duree_ecoulee, 3)
         etat_exec["resultats"].append(
@@ -1623,7 +2034,7 @@ def executer_executions_etude(
             )
         )
         deja_comparees = {str(c["variante"]) for c in etat_exec.get("comparaisons_banc", [])}
-        for var_nom in variantes_comparees:
+        for idx_banc, var_nom in enumerate(variantes_comparees, start=1):
             if var_nom in deja_comparees:
                 continue
             if _est_annulation_demandee(dossier, commande_id):
@@ -1669,6 +2080,21 @@ def executer_executions_etude(
                 continue
 
             duree_banc_max_s = max(1, min(depot.limites.duree_s, int(temps_restant_s)))
+            # Persister l'intention `en_cours` AVANT le lancement de la comparaison au Banc
+            etat_exec["mission_en_cours"] = {
+                "statut": "en_cours",
+                "type": "banc",
+                "index": idx_banc,
+                "variante": var_nom,
+                "cartouche": depot.cartouche,
+                "ref_champion": base_sha,
+                "ref_candidat": nom_branche_etude(commande_id, var_nom),
+                "sha_candidat": sha_attendu,
+                "heure": horodatage_iso(),
+                "delai_accorde_s": duree_banc_max_s,
+            }
+            _sauvegarder_exec()
+
             debut_b = time.monotonic()
             res_b = executer_banc(
                 config=config,
@@ -1686,16 +2112,18 @@ def executer_executions_etude(
                 str(res_b.get("sortie", "") or ""),
                 limite=TAILLE_SORTIE_ETUDE_MAX,
             )
+            etat_exec["mission_en_cours"] = None
             etat_exec["temps_consomme_s"] = round(temps_consomme_s + duree_b, 3)
             etat_exec["comparaisons_banc"].append(
                 {
+                    "index": idx_banc,
                     "variante": var_nom,
                     "ref_champion": base_sha,
                     "ref_candidat": nom_branche_etude(commande_id, var_nom),
                     "sha_candidat": sha_attendu,
                     "statut": res_b["statut"],
                     "cartouche": res_b["cartouche"],
-                    "verdict": res_b["verdict"],
+                    "verdict": _nettoyer_verdict_banc_rapport(res_b["verdict"]),
                     "code": res_b["code"],
                     "duree_s": float(res_b.get("duree_s", duree_b)),
                     "sortie": sortie_b,
@@ -1735,6 +2163,7 @@ def construire_rapport_etude(
         resultats_bruts.append(copie)
 
     nb_non_faites = sum(1 for r in resultats_bruts if r.get("statut") == "non_faite")
+    nb_interrompues_enclume = sum(1 for r in resultats_bruts if r.get("statut") == "interrompue")
     arret_plafond = executions_etat.get("arret_plafond")
     motif_arret = executions_etat.get("motif_arret_plafond")
     if arret_plafond or nb_non_faites > 0:
@@ -1745,9 +2174,32 @@ def construire_rapport_etude(
         if msg_plafond not in limites:
             limites.append(msg_plafond)
 
-    comparaisons_banc = list(executions_etat.get("comparaisons_banc") or [])
+    if nb_interrompues_enclume > 0:
+        msg_int_enc = (
+            f"{nb_interrompues_enclume} exécution(s) Enclume interrompue(s) lors d'un arrêt précédent "
+            "(délai accordé intégralement débité, non relancée(s))."
+        )
+        if msg_int_enc not in limites:
+            limites.append(msg_int_enc)
+
+    comparaisons_banc: list[dict[str, Any]] = []
+    for cmp_b in list(executions_etat.get("comparaisons_banc") or []):
+        copie_b = dict(cmp_b)
+        copie_b["verdict"] = _nettoyer_verdict_banc_rapport(cmp_b.get("verdict"))
+        comparaisons_banc.append(copie_b)
+
+    nb_interrompues_banc = sum(1 for c in comparaisons_banc if c.get("statut") == "interrompue")
+    if nb_interrompues_banc > 0:
+        msg_int_banc = (
+            f"{nb_interrompues_banc} comparaison(s) au Banc interrompue(s) lors d'un arrêt précédent "
+            "(délai accordé intégralement débité, non relancée(s))."
+        )
+        if msg_int_banc not in limites:
+            limites.append(msg_int_banc)
+
     banc_incomplet = any(
-        c.get("statut") in ("erreur", "non_faite", "non_applicable") for c in comparaisons_banc
+        c.get("statut") in ("erreur", "non_faite", "non_applicable", "interrompue")
+        for c in comparaisons_banc
     )
     if (
         _plan_compare_variante_a_reference(plan_etude)
@@ -1790,26 +2242,32 @@ def construire_rapport_etude(
 
 
 def rendre_rapport_etude_markdown(rapport: dict[str, Any]) -> str:
-    """Rend `rapport.md` incluant le verdict, la synthèse et le tableau brut écrit par le programme."""
+    """Rend `rapport.md` en échappant tout contenu non fiable (architecte, Banc, sorties)."""
+    duree_max_min = int(rapport.get("duree_max_min", DUREE_MAX_ETUDE_MIN))
     lignes: list[str] = [
         "# Rapport d'étude",
         "",
-        f"- **Commande** : `{rapport.get('commande_id', '')}`",
-        f"- **Dépôt** : `{rapport.get('depot', '')}`",
-        f"- **Question** : {rapport.get('question', '')}",
-        f"- **Base SHA** : `{rapport.get('base_sha', '')}`",
-        f"- **Critère** : {rapport.get('critere', '')}",
+        f"- **Commande** : `{_echapper_texte_markdown(str(rapport.get('commande_id', '')), multiligne=False)}`",
+        f"- **Dépôt** : `{_echapper_texte_markdown(str(rapport.get('depot', '')), multiligne=False)}`",
+        f"- **Question** : {_echapper_texte_markdown(str(rapport.get('question', '')), multiligne=False)}",
+        f"- **Base SHA** : `{_echapper_texte_markdown(str(rapport.get('base_sha', '')), multiligne=False)}`",
+        f"- **Critère** : {_echapper_texte_markdown(str(rapport.get('critere', '')), multiligne=False)}",
         f"- **Exécutions effectuées** : {rapport.get('nb_executions_effectuees', 0)} / {len(rapport.get('resultats_bruts', []))}",
-        f"- **Temps consommé** : {rapport.get('temps_consomme_s', 0.0)} s",
+        f"- **Temps consommé (Enclume + Banc)** : {rapport.get('temps_consomme_s', 0.0)} s / {duree_max_min * 60} s "
+        "(couvre les exécutions dans l'Enclume et les comparaisons au Banc, hors fabrication et relecture des variantes)",
         "",
     ]
 
     if rapport.get("arret_plafond"):
+        motif_plafond = _echapper_texte_markdown(
+            str(rapport.get("motif_arret_plafond") or rapport["arret_plafond"]),
+            multiligne=False,
+        )
         lignes.extend(
             [
                 "## Arrêt par plafond",
                 "",
-                f"- **Motif** : {rapport.get('motif_arret_plafond') or rapport['arret_plafond']}",
+                f"- **Motif** : {motif_plafond}",
                 "",
             ]
         )
@@ -1818,7 +2276,7 @@ def rendre_rapport_etude_markdown(rapport: dict[str, Any]) -> str:
         [
             "## Verdict",
             "",
-            str(rapport.get("verdict", "")).strip(),
+            _echapper_texte_markdown(str(rapport.get("verdict", "")).strip(), multiligne=True),
             "",
         ]
     )
@@ -1831,8 +2289,8 @@ def rendre_rapport_etude_markdown(rapport: dict[str, Any]) -> str:
         lignes.append("| --- | --- |")
         for ligne in tableau:
             lignes.append(
-                f"| {_echapper_cellule_md(str(ligne['execution']), max_len=120)} | "
-                f"{_echapper_cellule_md(str(ligne['resultat']), max_len=240)} |"
+                f"| {_echapper_cellule_md(str(ligne['execution']), max_len=200)} | "
+                f"{_echapper_cellule_md(str(ligne['resultat']), max_len=500)} |"
             )
     else:
         lignes.append("_Aucune ligne de synthèse._")
@@ -1850,7 +2308,7 @@ def rendre_rapport_etude_markdown(rapport: dict[str, Any]) -> str:
     )
     for res in bruts:
         code_txt = "—" if res.get("code") is None else str(res["code"])
-        statut_txt = "non faite" if res.get("statut") == "non_faite" else str(res.get("statut", ""))
+        statut_txt = "non faite" if res.get("statut") == "non_faite" else _echapper_cellule_md(str(res.get("statut", "")), max_len=40)
         extrait_source = (
             str(res.get("motif_non_faite"))
             if res.get("statut") == "non_faite" and res.get("motif_non_faite")
@@ -1873,12 +2331,13 @@ def rendre_rapport_etude_markdown(rapport: dict[str, Any]) -> str:
         lignes.append("### Extraits de sortie")
         lignes.append("")
         for res in extraits_non_vides:
-            sortie_txt = str(res.get("sortie") or "")
+            sortie_txt = _retirer_controles(str(res.get("sortie") or ""), garder_retour_ligne=True)
             cloture = _cloture_backticks_sure(sortie_txt)
             suffixe_tronq = " (tronquée)" if res.get("sortie_tronquee") else ""
+            exec_titre = _echapper_texte_markdown(str(res.get("execution", "")), multiligne=False)
             lignes.extend(
                 [
-                    f"#### Exécution #{res.get('index', '')} — `{res.get('execution', '')}`{suffixe_tronq}",
+                    f"#### Exécution #{res.get('index', '')} — `{exec_titre}`{suffixe_tronq}",
                     "",
                     f"{cloture}text",
                     sortie_txt,
@@ -1899,9 +2358,17 @@ def rendre_rapport_etude_markdown(rapport: dict[str, Any]) -> str:
         )
         for cmp_b in comparaisons:
             code_b = "—" if cmp_b.get("code") is None else str(cmp_b["code"])
+            verdict_b_propre = _nettoyer_verdict_banc_rapport(cmp_b.get("verdict"))
+            verdict_b_md = (
+                _echapper_cellule_md(verdict_b_propre, max_len=MAX_LONGUEUR_VERDICT_BANC)
+                if verdict_b_propre
+                else "—"
+            )
             lignes.append(
-                f"| `{cmp_b.get('variante', '')}` | `{cmp_b.get('cartouche', '')}` | "
-                f"{cmp_b.get('statut', '')} | {cmp_b.get('verdict') or '—'} | "
+                f"| `{_echapper_cellule_md(str(cmp_b.get('variante', '')), max_len=64)}` | "
+                f"`{_echapper_cellule_md(str(cmp_b.get('cartouche', '')), max_len=64)}` | "
+                f"{_echapper_cellule_md(str(cmp_b.get('statut', '')), max_len=40)} | "
+                f"{verdict_b_md} | "
                 f"{code_b} | {cmp_b.get('duree_s', 0.0)} |"
             )
         lignes.append("")
@@ -1911,7 +2378,7 @@ def rendre_rapport_etude_markdown(rapport: dict[str, Any]) -> str:
     lignes.append("")
     if limites:
         for lim in limites:
-            lignes.append(f"- {lim}")
+            lignes.append(f"- {_echapper_texte_markdown(str(lim), multiligne=False)}")
     else:
         lignes.append("_Aucune limite particulière signalée._")
     lignes.append("")
