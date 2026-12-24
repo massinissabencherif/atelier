@@ -943,6 +943,7 @@ def _transitionner_verrouille(
     bail_demarrage_jeton: str | None = None,
     delai_grace_s: int = DELAI_GRACE_DEMARRAGE_S,
     renouveler_bail_duree_s: int | None = None,
+    avant_transition: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     moment = maintenant_paris()
     bail_courant: dict[str, Any] | None = None
@@ -984,6 +985,10 @@ def _transitionner_verrouille(
         nouvel_etat,
         nature=commande.get("nature", NATURE_DEFAUT.value),
     )
+
+    details_hook: dict[str, Any] | None = None
+    if avant_transition is not None:
+        details_hook = avant_transition(dict(commande))
 
     maintenant = horodatage_iso(moment)
     nouvelle_revision = revision_actuelle + 1
@@ -1027,6 +1032,12 @@ def _transitionner_verrouille(
     )
     commande["historique_etats"] = historique
 
+    details_j: dict[str, Any] = {}
+    if details_hook:
+        details_j.update(details_hook)
+    if details_journal:
+        details_j.update(details_journal)
+
     evenement: dict[str, Any] = {
         "type": "transition",
         "commande_id": commande_id,
@@ -1037,10 +1048,16 @@ def _transitionner_verrouille(
         "cle_idempotence": cle,
         "ts": maintenant,
     }
-    if details_journal:
-        evenement["details"] = dict(details_journal)
+    if details_j:
+        evenement["details"] = details_j
 
-    details_arch = details_archives if details_archives is not None else details_journal
+    details_a: dict[str, Any] = {}
+    if details_hook:
+        details_a.update(details_hook)
+    if details_archives is not None:
+        details_a.update(details_archives)
+    elif details_journal:
+        details_a.update(details_journal)
     entree_outbox = _construire_entree_outbox(
         commande,
         evenement_journal=evenement,
@@ -1048,7 +1065,7 @@ def _transitionner_verrouille(
         etat_nouveau=etat_cible.value,
         action=action,
         cle_idempotence=cle_idempotence,
-        details_archives=details_arch,
+        details_archives=details_a or None,
     )
 
     # 1. Écriture des éventuels fichiers résultats (spec.md, plan.json, ...) sous verrou vérifié
@@ -1105,6 +1122,7 @@ def transitionner(
     bail_demarrage_jeton: str | None = None,
     delai_grace_s: int = DELAI_GRACE_DEMARRAGE_S,
     renouveler_bail_duree_s: int | None = None,
+    avant_transition: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Effectue une transition CAS sous verrou exclusif.
 
@@ -1137,6 +1155,7 @@ def transitionner(
             bail_demarrage_jeton=bail_demarrage_jeton,
             delai_grace_s=delai_grace_s,
             renouveler_bail_duree_s=renouveler_bail_duree_s,
+            avant_transition=avant_transition,
         )
 
 

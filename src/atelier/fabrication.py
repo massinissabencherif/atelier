@@ -755,6 +755,7 @@ def _executer_une_delegation(
     delai_min: int,
     lecture: bool,
     evenement_arret: threading.Event | None,
+    depuis: str | None | object = _BRANCHE_COMMANDE_DEFAUT,
 ) -> tuple[dict[str, Any], Path, float]:
     debut = time.monotonic()
     code_retour, stdout, stderr = _lancer_ia_delegue(
@@ -766,6 +767,7 @@ def _executer_une_delegation(
         chemin_consigne=chemin_consigne,
         delai_min=delai_min,
         lecture=lecture,
+        depuis=depuis,
         evenement_arret=evenement_arret,
     )
     duree_wall = round(time.monotonic() - debut, 3)

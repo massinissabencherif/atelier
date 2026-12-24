@@ -232,6 +232,8 @@ def _construire_detail_commande(config: Config, cmd: dict[str, Any]) -> dict[str
 
     rapport_json = _lire_json_si_present(dossier / "rapport.json")
     rapport_md = _lire_texte_si_present(dossier / "rapport.md")
+    plan_etude = _lire_json_si_present(dossier / "plan_etude.json")
+    plan_etude_md = _lire_texte_si_present(dossier / "plan_etude.md")
 
     journal = lire_journal(dossier)
     resume = resumer_commande(cmd)
@@ -241,6 +243,8 @@ def _construire_detail_commande(config: Config, cmd: dict[str, Any]) -> dict[str
         "demande": demande,
         "spec": spec,
         "plan": plan,
+        "plan_etude": plan_etude,
+        "plan_etude_markdown": plan_etude_md,
         "passes": passes,
         "livraison": livraison,
         "rapport_json": rapport_json,
@@ -381,6 +385,79 @@ def commander_analyse(
             conversation_id=conversation_id,
             config=config,
             cle_idempotence=cle_idempotence,
+            lancer_travailleur=lancer_travailleur,
+        )
+
+    return _executer_api(_run)
+
+
+def commander_etude(
+    cfg: Config | Path | str | None,
+    question: str,
+    depot: str,
+    *,
+    conversation_id: str | None = None,
+    cle_idempotence: str | None = None,
+    lancer_travailleur: bool = True,
+) -> dict[str, Any]:
+    """Crée une commande d'étude et lance la rédaction du plan d'étude."""
+
+    def _run() -> dict[str, Any]:
+        config = _resoudre_config(cfg)
+        return noyau.commander_etude(
+            question,
+            depot,
+            conversation_id=conversation_id,
+            config=config,
+            cle_idempotence=cle_idempotence,
+            lancer_travailleur=lancer_travailleur,
+        )
+
+    return _executer_api(_run)
+
+
+def valider_plan_etude(
+    cfg: Config | Path | str | None,
+    commande_id: str,
+    *,
+    revision: int | None = None,
+    cle_idempotence: str | None = None,
+    lancer_travailleur: bool = True,
+) -> dict[str, Any]:
+    """Valide le plan d'étude proposé et lance fabrication ou exécution."""
+
+    def _run() -> dict[str, Any]:
+        config = _resoudre_config(cfg)
+        return noyau.valider_plan_etude(
+            commande_id,
+            revision=revision,
+            cle_idempotence=cle_idempotence,
+            config=config,
+            lancer_travailleur=lancer_travailleur,
+        )
+
+    return _executer_api(_run)
+
+
+def corriger_plan_etude(
+    cfg: Config | Path | str | None,
+    commande_id: str,
+    remarque: str,
+    *,
+    revision: int | None = None,
+    cle_idempotence: str | None = None,
+    lancer_travailleur: bool = True,
+) -> dict[str, Any]:
+    """Demande une correction du plan d'étude (`etude_plan_propose -> etude_plan_en_cours`)."""
+
+    def _run() -> dict[str, Any]:
+        config = _resoudre_config(cfg)
+        return noyau.corriger_plan_etude(
+            commande_id,
+            remarque,
+            revision=revision,
+            cle_idempotence=cle_idempotence,
+            config=config,
             lancer_travailleur=lancer_travailleur,
         )
 

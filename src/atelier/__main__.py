@@ -23,12 +23,15 @@ from atelier.noyau import (
     classer,
     commander,
     commander_analyse,
+    commander_etude,
+    corriger_plan_etude,
     corriger_spec,
     etat,
     lancer_fabrication,
     reessayer,
     renvoyer,
     reprendre,
+    valider_plan_etude,
     valider_spec,
 )
 
@@ -182,6 +185,46 @@ def _construire_parseur() -> argparse.ArgumentParser:
         action="store_true",
         help="Attendre la fin de l'analyse avant de rendre la main",
     )
+
+    p_etude = sous.add_parser(
+        "etudier",
+        parents=[commun_sous],
+        help="Préparer une étude expérimentale (plan proposé puis validé)",
+    )
+    p_etude.add_argument("--depot", required=True, help="Nom du dépôt déclaré")
+    p_etude.add_argument("--question", required=True, help="Question de l'étude")
+    p_etude.add_argument("--conversation-id", default=None, help="Identifiant de conversation")
+    p_etude.add_argument("--cle-idempotence", default=None, help="Clé d'idempotence facultative")
+    p_etude.add_argument(
+        "--attendre",
+        action="store_true",
+        help="Attendre la proposition du plan d'étude avant de rendre la main",
+    )
+
+    p_val_etude = sous.add_parser(
+        "valider-plan-etude",
+        parents=[commun_sous],
+        help="Valider un plan d'étude proposé et lancer fabrication/exécution",
+    )
+    p_val_etude.add_argument("id", help="Identifiant de l'étude")
+    p_val_etude.add_argument("--revision", type=int, default=None)
+    p_val_etude.add_argument("--cle-idempotence", default=None)
+    p_val_etude.add_argument(
+        "--attendre",
+        action="store_true",
+        help="Attendre la fin de l'étude avant de rendre la main",
+    )
+
+    p_corr_etude = sous.add_parser(
+        "corriger-plan-etude",
+        parents=[commun_sous],
+        help="Demander une correction du plan d'étude proposé",
+    )
+    p_corr_etude.add_argument("id", help="Identifiant de l'étude")
+    p_corr_etude.add_argument("--remarque", required=True, help="Remarque de Massi")
+    p_corr_etude.add_argument("--revision", type=int, default=None)
+    p_corr_etude.add_argument("--cle-idempotence", default=None)
+    p_corr_etude.add_argument("--attendre", action="store_true")
 
     return parseur
 
@@ -384,6 +427,35 @@ def main(argv: list[str] | None = None) -> int:
                 conversation_id=args.conversation_id,
                 config=cfg,
                 cle_idempotence=args.cle_idempotence,
+            )
+            if args.attendre:
+                resultat = attendre_etape(resultat["id"], config=cfg)
+        elif sc == "etudier":
+            resultat = commander_etude(
+                args.question,
+                args.depot,
+                conversation_id=args.conversation_id,
+                config=cfg,
+                cle_idempotence=args.cle_idempotence,
+            )
+            if args.attendre:
+                resultat = attendre_etape(resultat["id"], config=cfg)
+        elif sc == "valider-plan-etude":
+            resultat = valider_plan_etude(
+                args.id,
+                revision=args.revision,
+                cle_idempotence=args.cle_idempotence,
+                config=cfg,
+            )
+            if args.attendre:
+                resultat = attendre_etape(resultat["id"], config=cfg)
+        elif sc == "corriger-plan-etude":
+            resultat = corriger_plan_etude(
+                args.id,
+                args.remarque,
+                revision=args.revision,
+                cle_idempotence=args.cle_idempotence,
+                config=cfg,
             )
             if args.attendre:
                 resultat = attendre_etape(resultat["id"], config=cfg)

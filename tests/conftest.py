@@ -69,6 +69,10 @@ elif props == {{"consigne"}}:
     role = "consigne_analyse"
 elif "constats" in props and "desaccords" in props:
     role = "rapport_analyse"
+elif "variantes" in props and "executions" in props:
+    role = "plan_etude"
+elif props == {{"verdict", "tableau", "limites"}}:
+    role = "rapport_etude"
 else:
     role = "inconnu"
 

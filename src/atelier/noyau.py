@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -46,10 +47,21 @@ from atelier.erreurs import (
     ErreurIntegration,
     ErreurVerification,
     NonImplemente,
+    PlanInvalide,
     RevisionPerimee,
     TransitionInterdite,
 )
 from atelier.etats import ETATS_ACTIFS, NATURE_DEFAUT, Etat, Nature
+from atelier.etude import (
+    empreinte_environnement,
+    executer_executions_etude,
+    executer_fabrication_etude,
+    executer_planification_etude,
+    executer_rapport_etude,
+    valider_plan_etude as valider_contenu_plan_etude,
+    valider_question_etude,
+    verifier_environnement_inchange,
+)
 from atelier.fabrication import charger_etat_passe, executer_fabrication, numero_passe_courante
 from atelier.livraison import (
     construire_carte_livraison,
@@ -352,6 +364,9 @@ def _finaliser_annulation_si_demandee(
         Etat.ABANDONNEE,
         revision_attendue=int(cmd["revision"]),
         action="annulation_terminee",
+        avant_transition=lambda c: _nettoyer_branches_etude_verifie(
+            config, commande_id, c, action_label="annuler"
+        ),
     )
     reconcilier_commande(config, commande_id)
     return True
@@ -397,13 +412,14 @@ def executer_etape(
     jeton_bail: str | None = None,
     enchainer_spec: bool = True,
     enchainer_verification: bool = True,
+    enchainer_execution: bool = True,
     enchainer_rapport: bool = True,
     evenement_arret: threading.Event | None = None,
     lecteur_quotas: Callable[[], dict[str, Any]] | None = None,
     lanceur_enclume: Callable[..., Any] | None = None,
     lanceur_banc: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Exécute de façon synchrone une étape longue (`spec_en_cours`, `plan_en_cours`, `en_fabrication`, `verification`, `analyse_en_cours`, `rapport_en_cours`)."""
+    """Exécute de façon synchrone une étape longue (modification, analyse ou étude)."""
     if evenement_arret is not None and evenement_arret.is_set():
         raise BailPerdu(
             f"Bail perdu avant l'exécution de {etape.value} pour {commande_id}",
@@ -495,6 +511,70 @@ def executer_etape(
 
     if etape == Etat.RAPPORT_EN_COURS:
         nature_cmd = str(cmd.get("nature") or NATURE_DEFAUT.value)
+        if nature_cmd == Nature.ETUDE.value:
+            depot_etude = config.depots.get(cmd["depot"])
+            if depot_etude is None:
+                return _passer_en_echec(
+                    config,
+                    commande_id,
+                    etape,
+                    revision_attendue,
+                    ConfigurationInvalide(f"Dépôt non déclaré : {cmd['depot']!r}"),
+                    jeton_bail=jeton_bail,
+                )
+            try:
+                rapport_json, rapport_md = executer_rapport_etude(
+                    config=config,
+                    commande_id=commande_id,
+                    commande=cmd,
+                    depot=depot_etude,
+                    evenement_arret=evenement_arret,
+                )
+            except BailPerdu:
+                raise
+            except Exception as exc:
+                return _passer_en_echec(
+                    config, commande_id, etape, revision_attendue, exc, jeton_bail=jeton_bail
+                )
+
+            if evenement_arret is not None and evenement_arret.is_set():
+                raise BailPerdu(
+                    f"Bail perdu avant l'écriture du rapport d'étude pour {commande_id}",
+                    details={"commande_id": commande_id},
+                )
+
+            cmd_pret, _deja = transitionner(
+                config.dossier_commandes,
+                commande_id,
+                Etat.RAPPORT_PRET,
+                revision_attendue=revision_attendue,
+                action="rapport_etude_rendu",
+                mises_a_jour={
+                    "etape_echec": None,
+                    "motif_echec": None,
+                    "etape_interrompue": None,
+                },
+                details_journal={
+                    "nb_executions_effectuees": rapport_json["nb_executions_effectuees"],
+                    "temps_consomme_s": rapport_json["temps_consomme_s"],
+                    "arret_plafond": rapport_json["arret_plafond"],
+                },
+                details_archives={
+                    "nature": Nature.ETUDE.value,
+                    "nb_executions_effectuees": rapport_json["nb_executions_effectuees"],
+                    "temps_consomme_s": rapport_json["temps_consomme_s"],
+                    "arret_plafond": rapport_json["arret_plafond"],
+                },
+                jeton_bail=jeton_bail,
+                etat_attendu=Etat.RAPPORT_EN_COURS,
+                fichiers_resultat={
+                    dossier / "rapport.json": rapport_json,
+                    dossier / "rapport.md": rapport_md,
+                },
+            )
+            reconcilier_commande(config, commande_id)
+            return cmd_pret
+
         if nature_cmd != Nature.ANALYSE.value:
             raise NonImplemente(
                 f"La rédaction de rapport pour la nature {nature_cmd!r} n'est pas encore implémentée",
@@ -580,6 +660,229 @@ def executer_etape(
             ConfigurationInvalide(f"Dépôt non déclaré : {cmd['depot']!r}"),
             jeton_bail=jeton_bail,
         )
+
+    if etape == Etat.ETUDE_PLAN_EN_COURS:
+        try:
+            plan_etude, plan_etude_md, plan_etude_bytes, sha_plan_propose = (
+                executer_planification_etude(
+                    config=config,
+                    commande_id=commande_id,
+                    commande=cmd,
+                    depot=depot,
+                    revision_attendue=revision_attendue,
+                    jeton_bail=jeton_bail,
+                    evenement_arret=evenement_arret,
+                )
+            )
+        except BailPerdu:
+            raise
+        except Exception as exc:
+            if _finaliser_annulation_si_demandee(config, commande_id, jeton_bail=jeton_bail):
+                return lire_commande(config.dossier_commandes, commande_id)
+            return _passer_en_echec(
+                config, commande_id, etape, revision_attendue, exc, jeton_bail=jeton_bail
+            )
+
+        if evenement_arret is not None and evenement_arret.is_set():
+            raise BailPerdu(
+                f"Bail perdu avant l'écriture du plan d'étude pour {commande_id}",
+                details={"commande_id": commande_id},
+            )
+        if _finaliser_annulation_si_demandee(config, commande_id, jeton_bail=jeton_bail):
+            return lire_commande(config.dossier_commandes, commande_id)
+
+        cmd_prop, _deja = transitionner(
+            config.dossier_commandes,
+            commande_id,
+            Etat.ETUDE_PLAN_PROPOSE,
+            revision_attendue=revision_attendue,
+            action="plan_etude_propose",
+            mises_a_jour={
+                "plan_etude_valide": False,
+                "plan_etude_propose_sha256": sha_plan_propose,
+                "environnement_etude_sha256": empreinte_environnement(depot),
+                "plan_etude_sha256": None,
+                "plan_etude_valide_le": None,
+                "etape_echec": None,
+                "motif_echec": None,
+                "etape_interrompue": None,
+            },
+            details_journal={
+                "nb_variantes": len(plan_etude["variantes"]),
+                "nb_executions": len(plan_etude["executions"]),
+                "duree_max_min": plan_etude["duree_max_min"],
+                "plan_etude_propose_sha256": sha_plan_propose,
+            },
+            details_archives={
+                "nb_variantes": len(plan_etude["variantes"]),
+                "nb_executions": len(plan_etude["executions"]),
+                "duree_max_min": plan_etude["duree_max_min"],
+                "plan_etude_propose_sha256": sha_plan_propose,
+            },
+            jeton_bail=jeton_bail,
+            etat_attendu=Etat.ETUDE_PLAN_EN_COURS,
+            fichiers_resultat={
+                dossier / "plan_etude.json": plan_etude_bytes,
+                dossier / "plan_etude.md": plan_etude_md,
+            },
+        )
+        reconcilier_commande(config, commande_id)
+        return cmd_prop
+
+    if etape == Etat.ETUDE_FABRICATION:
+        try:
+            res_fab_etude = executer_fabrication_etude(
+                config=config,
+                commande_id=commande_id,
+                commande=cmd,
+                depot=depot,
+                revision_attendue=revision_attendue,
+                jeton_bail=jeton_bail,
+                evenement_arret=evenement_arret,
+                lecteur_quotas=lecteur_quotas,
+            )
+        except BailPerdu:
+            raise
+        except Exception as exc:
+            if _finaliser_annulation_si_demandee(config, commande_id, jeton_bail=jeton_bail):
+                return lire_commande(config.dossier_commandes, commande_id)
+            return _passer_en_echec(
+                config, commande_id, etape, revision_attendue, exc, jeton_bail=jeton_bail
+            )
+
+        if evenement_arret is not None and evenement_arret.is_set():
+            raise BailPerdu(
+                f"Bail perdu en fin de fabrication d'étude pour {commande_id}",
+                details={"commande_id": commande_id},
+            )
+        if res_fab_etude.statut == "annulee" or _finaliser_annulation_si_demandee(
+            config, commande_id, jeton_bail=jeton_bail
+        ):
+            return lire_commande(config.dossier_commandes, commande_id)
+
+        if res_fab_etude.statut != "pret_execution":
+            err = ErreurAtelier(
+                res_fab_etude.motif or "Échec de fabrication des variantes d'étude",
+                code=res_fab_etude.code_erreur or "ETUDE_FABRICATION_ECHEC",
+            )
+            return _passer_en_echec(
+                config, commande_id, etape, revision_attendue, err, jeton_bail=jeton_bail
+            )
+
+        variantes_shas = dict(res_fab_etude.variantes_head_sha or {})
+        cmd_exec, _deja = transitionner(
+            config.dossier_commandes,
+            commande_id,
+            Etat.ETUDE_EXECUTION,
+            revision_attendue=revision_attendue,
+            action="fabrication_etude_terminee",
+            mises_a_jour={
+                "variantes_head_sha": variantes_shas,
+                "etape_echec": None,
+                "motif_echec": None,
+                "etape_interrompue": None,
+            },
+            details_journal={"variantes": sorted(variantes_shas.keys())},
+            details_archives={"variantes_head_sha": variantes_shas},
+            jeton_bail=jeton_bail,
+            etat_attendu=Etat.ETUDE_FABRICATION,
+            renouveler_bail_duree_s=config.bail_duree_s if jeton_bail else None,
+        )
+        reconcilier_commande(config, commande_id)
+        if enchainer_execution:
+            return executer_etape(
+                config,
+                commande_id,
+                Etat.ETUDE_EXECUTION,
+                revision_attendue=int(cmd_exec["revision"]),
+                jeton_bail=jeton_bail,
+                enchainer_rapport=enchainer_rapport,
+                evenement_arret=evenement_arret,
+                lecteur_quotas=lecteur_quotas,
+                lanceur_enclume=lanceur_enclume,
+                lanceur_banc=lanceur_banc,
+            )
+        return cmd_exec
+
+    if etape == Etat.ETUDE_EXECUTION:
+        try:
+            res_exec_etude = executer_executions_etude(
+                config=config,
+                commande_id=commande_id,
+                commande=cmd,
+                depot=depot,
+                revision_attendue=revision_attendue,
+                jeton_bail=jeton_bail,
+                evenement_arret=evenement_arret,
+                lanceur_enclume=lanceur_enclume,
+                lanceur_banc=lanceur_banc,
+            )
+        except BailPerdu:
+            raise
+        except Exception as exc:
+            if _finaliser_annulation_si_demandee(config, commande_id, jeton_bail=jeton_bail):
+                return lire_commande(config.dossier_commandes, commande_id)
+            return _passer_en_echec(
+                config, commande_id, etape, revision_attendue, exc, jeton_bail=jeton_bail
+            )
+
+        if evenement_arret is not None and evenement_arret.is_set():
+            raise BailPerdu(
+                f"Bail perdu en fin d'exécution d'étude pour {commande_id}",
+                details={"commande_id": commande_id},
+            )
+        if res_exec_etude.statut == "annulee" or _finaliser_annulation_si_demandee(
+            config, commande_id, jeton_bail=jeton_bail
+        ):
+            return lire_commande(config.dossier_commandes, commande_id)
+
+        if res_exec_etude.statut != "pret_rapport" or res_exec_etude.executions_etat is None:
+            err = ErreurAtelier(
+                res_exec_etude.motif or "Échec des exécutions d'étude",
+                code=res_exec_etude.code_erreur or "ETUDE_EXECUTION_ECHEC",
+            )
+            return _passer_en_echec(
+                config, commande_id, etape, revision_attendue, err, jeton_bail=jeton_bail
+            )
+
+        etat_ex = res_exec_etude.executions_etat
+        cmd_rap, _deja = transitionner(
+            config.dossier_commandes,
+            commande_id,
+            Etat.RAPPORT_EN_COURS,
+            revision_attendue=revision_attendue,
+            action="execution_etude_terminee",
+            mises_a_jour={
+                "etape_echec": None,
+                "motif_echec": None,
+                "etape_interrompue": None,
+            },
+            details_journal={
+                "nb_executions_effectuees": etat_ex["nb_executions_effectuees"],
+                "temps_consomme_s": etat_ex["temps_consomme_s"],
+                "arret_plafond": etat_ex.get("arret_plafond"),
+            },
+            details_archives={
+                "nb_executions_effectuees": etat_ex["nb_executions_effectuees"],
+                "temps_consomme_s": etat_ex["temps_consomme_s"],
+                "arret_plafond": etat_ex.get("arret_plafond"),
+            },
+            jeton_bail=jeton_bail,
+            etat_attendu=Etat.ETUDE_EXECUTION,
+            renouveler_bail_duree_s=config.bail_duree_s if jeton_bail else None,
+        )
+        reconcilier_commande(config, commande_id)
+        if enchainer_rapport:
+            return executer_etape(
+                config,
+                commande_id,
+                Etat.RAPPORT_EN_COURS,
+                revision_attendue=int(cmd_rap["revision"]),
+                jeton_bail=jeton_bail,
+                evenement_arret=evenement_arret,
+                lecteur_quotas=lecteur_quotas,
+            )
+        return cmd_rap
 
     demande = (dossier / "demande.md").read_text(encoding="utf-8")
 
@@ -1182,6 +1485,246 @@ def commander_analyse(
     return cmd
 
 
+def commander_etude(
+    question: str,
+    depot: str,
+    *,
+    conversation_id: str | None = None,
+    config: Config | None = None,
+    cle_idempotence: str | None = None,
+    lancer_travailleur: bool = True,
+) -> dict[str, Any]:
+    """Crée une commande d'étude, fige `base_sha` à la création et lance la planification."""
+    cfg = config or charger_config()
+    question_nette = valider_question_etude(question)
+    if not isinstance(depot, str) or depot not in cfg.depots:
+        raise ConfigurationInvalide(
+            f"Dépôt inconnu ou non déclaré : {depot!r}",
+            details={"depot": depot, "depots_connus": sorted(cfg.depots.keys())},
+        )
+    depot_obj = cfg.depots[depot]
+    base_sha = _base_sha_depot(depot_obj)
+    if not base_sha:
+        raise ErreurBranche(
+            f"Impossible de figer base_sha pour le dépôt {depot!r} ({depot_obj.chemin})",
+            code="REF_INTROUVABLE",
+            details={"depot": depot, "chemin": str(depot_obj.chemin)},
+        )
+
+    titre = titre_depuis_question(question_nette)
+    demande_md = (
+        f"# Étude : {titre}\n\n"
+        f"{question_nette}\n\n"
+        f"- Dépôt : `{depot}`\n"
+        f"- Base SHA : `{base_sha}`\n"
+    )
+
+    cmd, deja_existante, jeton_bail = creer_commande_idempotente(
+        cfg.dossier_commandes,
+        generer_id=lambda: _generer_id(f"etude-{titre}"),
+        depot=depot,
+        titre=titre,
+        demande_markdown=demande_md,
+        voie="normale",
+        etat_initial=Etat.ETUDE_PLAN_EN_COURS,
+        nature=Nature.ETUDE,
+        conversation_id=conversation_id,
+        base_sha=base_sha,
+        cle_idempotence=cle_idempotence,
+        champs_extra={
+            "question": question_nette,
+            "plan_etude_valide": False,
+            "plan_etude_sha256": None,
+            "plan_etude_valide_le": None,
+            "variantes_head_sha": {},
+        },
+        creer_bail_demarrage=lancer_travailleur,
+        delai_grace_s=cfg.bail_grace_demarrage_s,
+    )
+    reconcilier_commande(cfg, str(cmd["id"]))
+    if not deja_existante and lancer_travailleur:
+        _lancer_etape_detachee(
+            cfg,
+            str(cmd["id"]),
+            Etat.ETUDE_PLAN_EN_COURS,
+            revision=int(cmd["revision"]),
+            jeton=jeton_bail,
+        )
+    return cmd
+
+
+def valider_plan_etude(
+    commande_id: str,
+    *,
+    revision: int | None = None,
+    cle_idempotence: str | None = None,
+    config: Config | None = None,
+    lancer_travailleur: bool = True,
+) -> dict[str, Any]:
+    """Valide le plan d'étude proposé, fige son empreinte SHA-256 et lance fabrication ou exécution."""
+    cfg = config or charger_config()
+    _verifier_baux_et_recuperer(cfg)
+    cmd = lire_commande(cfg.dossier_commandes, commande_id)
+    rev, cle = _resoudre_revision_et_cle(cmd, "valider_plan_etude", revision, cle_idempotence)
+
+    if cle in cmd.get("cles_idempotence", {}):
+        reconcilier_commande(cfg, commande_id)
+        return cmd
+
+    if int(cmd["revision"]) != rev:
+        raise RevisionPerimee(
+            f"Révision périmée pour {commande_id} : attendue {rev}, actuelle {cmd['revision']}",
+            details={
+                "commande_id": commande_id,
+                "revision_attendue": rev,
+                "revision_actuelle": int(cmd["revision"]),
+                "etat_actuel": cmd["etat"],
+            },
+        )
+
+    if cmd["etat"] != Etat.ETUDE_PLAN_PROPOSE.value:
+        raise TransitionInterdite(
+            f"La validation du plan d'étude requiert l'état 'etude_plan_propose' "
+            f"(actuel : {cmd['etat']!r})",
+            details={
+                "commande_id": commande_id,
+                "source": cmd["etat"],
+                "cible": Etat.ETUDE_FABRICATION.value,
+            },
+        )
+
+    dossier = dossier_de_commande(cfg.dossier_commandes, commande_id)
+    chemin_plan = dossier / "plan_etude.json"
+    if not chemin_plan.is_file():
+        raise DemandeInvalide(
+            f"Impossible de valider : plan_etude.json absent pour {commande_id}",
+            details={"commande_id": commande_id},
+        )
+
+    try:
+        brut_bytes = chemin_plan.read_bytes()
+        donnees_plan = json.loads(brut_bytes.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise DemandeInvalide(
+            f"Impossible de lire plan_etude.json pour {commande_id} : {exc}",
+            details={"commande_id": commande_id},
+        ) from exc
+
+    plan_valide = valider_contenu_plan_etude(
+        donnees_plan,
+        cfg,
+        depot_attendu=str(cmd["depot"]),
+    )
+    sha_plan = f"sha256:{hashlib.sha256(brut_bytes).hexdigest()}"
+    sha_propose = cmd.get("plan_etude_propose_sha256")
+    if isinstance(sha_propose, str) and sha_propose and sha_plan != sha_propose:
+        raise PlanInvalide(
+            "Le fichier plan_etude.json a été modifié entre sa proposition et sa validation "
+            f"(empreinte proposée {sha_propose[:19]}…, actuelle {sha_plan[:19]}…)",
+            code="PLAN_ETUDE_MODIFIE",
+            details={
+                "commande_id": commande_id,
+                "sha_propose": sha_propose,
+                "sha_actuel": sha_plan,
+            },
+        )
+    verifier_environnement_inchange(
+        cfg.depots[str(cmd["depot"])], cmd.get("environnement_etude_sha256")
+    )
+    cible = Etat.ETUDE_FABRICATION if plan_valide["variantes"] else Etat.ETUDE_EXECUTION
+    jeton_bail = secrets.token_hex(16) if lancer_travailleur else None
+
+    cmd_maj, deja = transitionner(
+        cfg.dossier_commandes,
+        commande_id,
+        cible,
+        revision_attendue=rev,
+        action="valider_plan_etude",
+        cle_idempotence=cle,
+        mises_a_jour={
+            "plan_etude_valide": True,
+            "plan_etude_sha256": sha_plan,
+            "plan_etude_valide_le": horodatage_iso(),
+            "etape_echec": None,
+            "motif_echec": None,
+        },
+        details_journal={
+            "plan_etude_sha256": sha_plan,
+            "nb_variantes": len(plan_valide["variantes"]),
+            "nb_executions": len(plan_valide["executions"]),
+        },
+        details_archives={
+            "plan_etude_sha256": sha_plan,
+            "nb_variantes": len(plan_valide["variantes"]),
+            "nb_executions": len(plan_valide["executions"]),
+        },
+        bail_demarrage_jeton=jeton_bail,
+        delai_grace_s=cfg.bail_grace_demarrage_s,
+    )
+    reconcilier_commande(cfg, commande_id)
+    if not deja and lancer_travailleur:
+        _lancer_etape_detachee(
+            cfg,
+            commande_id,
+            cible,
+            revision=int(cmd_maj["revision"]),
+            jeton=jeton_bail,
+        )
+    return cmd_maj
+
+
+def corriger_plan_etude(
+    commande_id: str,
+    remarque: str,
+    *,
+    revision: int | None = None,
+    cle_idempotence: str | None = None,
+    config: Config | None = None,
+    lancer_travailleur: bool = True,
+) -> dict[str, Any]:
+    """Demande une correction du plan d'étude (`etude_plan_propose -> etude_plan_en_cours`)."""
+    if not isinstance(remarque, str) or not remarque.strip():
+        raise DemandeInvalide("La remarque de correction ne peut pas être vide")
+    cfg = config or charger_config()
+    _verifier_baux_et_recuperer(cfg)
+    cmd = lire_commande(cfg.dossier_commandes, commande_id)
+    rev, cle = _resoudre_revision_et_cle(cmd, "corriger_plan_etude", revision, cle_idempotence)
+
+    remarques = list(cmd.get("remarques", []))
+    remarques.append(remarque.strip())
+    jeton_bail = secrets.token_hex(16) if lancer_travailleur else None
+
+    cmd_maj, deja = transitionner(
+        cfg.dossier_commandes,
+        commande_id,
+        Etat.ETUDE_PLAN_EN_COURS,
+        revision_attendue=rev,
+        action="corriger_plan_etude",
+        cle_idempotence=cle,
+        mises_a_jour={
+            "remarques": remarques,
+            "plan_etude_valide": False,
+            "plan_etude_propose_sha256": None,
+            "environnement_etude_sha256": None,
+            "plan_etude_sha256": None,
+            "plan_etude_valide_le": None,
+        },
+        details_journal={"remarque": remarque.strip()},
+        bail_demarrage_jeton=jeton_bail,
+        delai_grace_s=cfg.bail_grace_demarrage_s,
+    )
+    reconcilier_commande(cfg, commande_id)
+    if not deja and lancer_travailleur:
+        _lancer_etape_detachee(
+            cfg,
+            commande_id,
+            Etat.ETUDE_PLAN_EN_COURS,
+            revision=int(cmd_maj["revision"]),
+            jeton=jeton_bail,
+        )
+    return cmd_maj
+
+
 def etat(
     commande_id: str | None = None,
     *,
@@ -1322,6 +1865,15 @@ def abandonner(
         if motif is not None and motif.strip():
             mises_a_jour["motif_abandon"] = motif.strip()
 
+        avant_abandon = (
+            (
+                lambda c: _nettoyer_branches_etude_verifie(
+                    cfg, commande_id, c, action_label="annuler"
+                )
+            )
+            if cible == Etat.ABANDONNEE
+            else None
+        )
         cmd_maj, deja = transitionner(
             cfg.dossier_commandes,
             commande_id,
@@ -1331,6 +1883,7 @@ def abandonner(
             cle_idempotence=cle,
             mises_a_jour=mises_a_jour or None,
             details_journal={"motif": motif.strip()} if motif and motif.strip() else None,
+            avant_transition=avant_abandon,
         )
     reconcilier_commande(cfg, commande_id)
     if not deja and cible == Etat.ANNULATION_DEMANDEE:
@@ -1924,6 +2477,49 @@ def _est_depot_git(chemin: Path) -> bool:
         return False
 
 
+def _nettoyer_branches_etude_verifie(
+    cfg: Config,
+    commande_id: str,
+    cmd_verrouillee: dict[str, Any],
+    *,
+    action_label: str,
+) -> dict[str, Any] | None:
+    """Supprime localement et vérifie la disparition des branches `etude/<id>/*` pour une étude."""
+    if str(cmd_verrouillee.get("nature") or NATURE_DEFAUT.value) != Nature.ETUDE.value:
+        return None
+    nom_depot = str(cmd_verrouillee["depot"])
+    depot = cfg.depots.get(nom_depot)
+    if depot is None:
+        raise ConfigurationInvalide(
+            f"Impossible de {action_label} l'étude {commande_id} : dépôt {nom_depot!r} non déclaré",
+            details={"commande_id": commande_id, "depot": nom_depot},
+        )
+    if not depot.chemin.is_dir():
+        raise ErreurBranche(
+            f"Impossible de {action_label} l'étude {commande_id} : "
+            f"dépôt local {nom_depot!r} absent ({depot.chemin})",
+            code="DEPOT_ABSENT",
+            details={
+                "commande_id": commande_id,
+                "depot": nom_depot,
+                "chemin": str(depot.chemin),
+            },
+        )
+    if not _est_depot_git(depot.chemin):
+        raise ErreurBranche(
+            f"Impossible de {action_label} l'étude {commande_id} : "
+            f"{depot.chemin} n'est pas reconnu comme dépôt Git",
+            code="DEPOT_GIT_INVALIDE",
+            details={
+                "commande_id": commande_id,
+                "depot": nom_depot,
+                "chemin": str(depot.chemin),
+            },
+        )
+    branches_supprimees = supprimer_branches_etude(depot.chemin, commande_id)
+    return {"branches_supprimees": branches_supprimees} if branches_supprimees else None
+
+
 def classer(
     commande_id: str,
     *,
@@ -1940,47 +2536,14 @@ def classer(
     cfg = config or charger_config()
     _verifier_baux_et_recuperer(cfg)
 
-    def _nettoyer_etude_avant_classement(cmd_verrouillee: dict[str, Any]) -> dict[str, Any] | None:
-        if str(cmd_verrouillee.get("nature") or NATURE_DEFAUT.value) != Nature.ETUDE.value:
-            return None
-        nom_depot = str(cmd_verrouillee["depot"])
-        depot = cfg.depots.get(nom_depot)
-        if depot is None:
-            raise ConfigurationInvalide(
-                f"Impossible de classer l'étude {commande_id} : dépôt {nom_depot!r} non déclaré",
-                details={"commande_id": commande_id, "depot": nom_depot},
-            )
-        if not depot.chemin.is_dir():
-            raise ErreurBranche(
-                f"Impossible de classer l'étude {commande_id} : "
-                f"dépôt local {nom_depot!r} absent ({depot.chemin})",
-                code="DEPOT_ABSENT",
-                details={
-                    "commande_id": commande_id,
-                    "depot": nom_depot,
-                    "chemin": str(depot.chemin),
-                },
-            )
-        if not _est_depot_git(depot.chemin):
-            raise ErreurBranche(
-                f"Impossible de classer l'étude {commande_id} : "
-                f"{depot.chemin} n'est pas reconnu comme dépôt Git",
-                code="DEPOT_GIT_INVALIDE",
-                details={
-                    "commande_id": commande_id,
-                    "depot": nom_depot,
-                    "chemin": str(depot.chemin),
-                },
-            )
-        branches_supprimees = supprimer_branches_etude(depot.chemin, commande_id)
-        return {"branches_supprimees": branches_supprimees} if branches_supprimees else None
-
     cmd_maj, _deja = classer_commande(
         cfg.dossier_commandes,
         commande_id,
         revision_attendue=revision,
         cle_idempotence=cle_idempotence,
-        avant_classement=_nettoyer_etude_avant_classement,
+        avant_classement=lambda c: _nettoyer_branches_etude_verifie(
+            cfg, commande_id, c, action_label="classer"
+        ),
     )
     reconcilier_commande(cfg, commande_id)
     return cmd_maj
