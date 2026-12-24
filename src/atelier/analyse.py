@@ -8,6 +8,7 @@ puis l'architecte consolide leurs comptes rendus (traités comme données) en
 
 from __future__ import annotations
 
+import hashlib
 import re
 import threading
 from collections.abc import Callable
@@ -36,7 +37,7 @@ AGENTS_ANALYSE_DEFAUT: tuple[str, ...] = ("codex", "antigravity")
 AGENTS_ANALYSE_VALIDES: frozenset[str] = frozenset(AGENTS_ANALYSE_DEFAUT)
 MAX_CHEMINS_CIBLE = 20
 DELAI_ANALYSE_MIN = 20
-TITRE_DELEGATION_ANALYSE = "analyse-croisee"
+LIMITE_ACCES_DEPOT = "Les agents ont eu accès à tout le dépôt déclaré."
 
 _CARACTERES_GLOB = ("*", "?", "[")
 _LETTRE_LECTEUR = re.compile(r"^[A-Za-z]:")
@@ -341,6 +342,33 @@ def filtrer_agents_selon_quotas(
     return retenus, absents, quotas_5h
 
 
+def id_court_commande(commande_id: str) -> str:
+    """Dérive un identifiant court déterministe et sans collision pour une commande."""
+    return hashlib.sha256(commande_id.encode("utf-8")).hexdigest()[:10]
+
+
+def titre_delegation_analyse(commande_id: str, agent: str) -> str:
+    """Construit un titre de délégation unique par agent : `analyse-<id court>-<agent>`."""
+    return f"analyse-{id_court_commande(commande_id)}-{agent}"
+
+
+def _integrer_chemins_focus(consigne: str, cible: dict[str, Any]) -> str:
+    """Garantit que les chemins de focus fournis sont explicitement cités dans la consigne."""
+    chemins = cible.get("chemins") if "depot" in cible else None
+    if not chemins:
+        return consigne.rstrip() + "\n"
+    manquants = [c for c in chemins if c not in consigne]
+    if not manquants:
+        return consigne.rstrip() + "\n"
+    lignes_chemins = "\n".join(f"- `{c}`" for c in chemins)
+    return (
+        f"{consigne.rstrip()}\n\n"
+        "## Chemins de focus\n\n"
+        "Concentre l'analyse en priorité sur les chemins suivants :\n"
+        f"{lignes_chemins}\n"
+    )
+
+
 def _deleguer_un_agent_lecture(
     *,
     config: Config,
@@ -357,6 +385,7 @@ def _deleguer_un_agent_lecture(
     Renvoie `(compte_rendu, None)` en cas de succès ou `(None, absence)` en cas d'échec.
     Propage `BailPerdu` sans l'avaler.
     """
+    titre_delegation = titre_delegation_analyse(commande_id, agent)
     try:
         code_retour, stdout, stderr = _lancer_ia_delegue(
             config=config,
@@ -365,7 +394,7 @@ def _deleguer_un_agent_lecture(
             depuis=None,
             commande_id=commande_id,
             agent=agent,
-            titre=TITRE_DELEGATION_ANALYSE,
+            titre=titre_delegation,
             chemin_consigne=chemin_consigne,
             delai_min=delai_min,
             lecture=True,
@@ -391,7 +420,7 @@ def _deleguer_un_agent_lecture(
             agent_attendu=agent,
             mode_attendu="relecture",
             chantier_attendu=nom_chantier_delegation(commande_id),
-            titre_attendu=TITRE_DELEGATION_ANALYSE,
+            titre_attendu=titre_delegation,
         )
     except ErreurDelegation as exc:
         return None, {"agent": agent, "raison": exc.message}
@@ -469,7 +498,8 @@ def executer_collecte_analyse(
     )
     consigne_texte = sortie_consigne["consigne"]
     chemin_consigne = dossier / "analyse" / "consigne.md"
-    contenu_consigne = consigne_texte.rstrip() + "\n"
+    contenu_consigne = _integrer_chemins_focus(consigne_texte, cible)
+    consigne_effective = contenu_consigne.rstrip()
     if jeton_bail is not None:
         ecrire_resultat_sous_verrou(
             dossier,
@@ -554,7 +584,7 @@ def executer_collecte_analyse(
         "agents_presents": [cr["agent"] for cr in comptes_rendus],
         "agents_absents": agents_absents,
         "quotas_5h": quotas_5h,
-        "consigne": consigne_texte,
+        "consigne": consigne_effective,
         "delai_min": delai_min,
         "comptes_rendus": comptes_rendus,
         "jetons_par_agent": jetons_par_agent,
@@ -573,6 +603,10 @@ def construire_rapport_analyse(
     produit_le: str | None = None,
 ) -> dict[str, Any]:
     """Assemble le dictionnaire complet de `rapport.json`."""
+    limites = list(consolidation["limites"])
+    if "depot" in cible and LIMITE_ACCES_DEPOT not in limites:
+        limites.append(LIMITE_ACCES_DEPOT)
+
     return {
         "schema_version": SCHEMA_RAPPORT_ANALYSE_VERSION,
         "nature": "analyse",
@@ -585,7 +619,7 @@ def construire_rapport_analyse(
         "resume": consolidation["resume"],
         "constats": list(consolidation["constats"]),
         "desaccords": list(consolidation["desaccords"]),
-        "limites": list(consolidation["limites"]),
+        "limites": limites,
         "jetons_par_agent": dict(collecte.get("jetons_par_agent", {})),
         "produit_le": produit_le or horodatage_iso(),
     }
