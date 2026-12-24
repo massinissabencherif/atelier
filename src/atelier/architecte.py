@@ -24,6 +24,8 @@ SCHEMA_SPEC_VERSION = 1
 SCHEMA_LIVRAISON_VERSION = 1
 MAX_LONGUEUR_CONSIGNE_ANALYSE = 8000
 
+# Claude Code ne consulte que les règles `Read(chemin)`, qui gouvernent aussi Glob et Grep. Les règles `Glob` et `Grep`
+# ne protègent rien par elles-mêmes : elles restent pour dire l'intention, ne jamais retirer `Read` en comptant sur elles.
 OUTILS_INTERDITS_SECRETS: tuple[str, ...] = ("Read", "Glob", "Grep")
 MOTIFS_SECRETS_ARCHITECTE: tuple[str, ...] = (
     "//**/.env",
@@ -45,7 +47,11 @@ SETTINGS_INTERDICTION_SECRETS = json.dumps(
 # Alias conservé pour compatibilité ascendante des imports existants
 SETTINGS_INTERDICTION_ENV = SETTINGS_INTERDICTION_SECRETS
 
-AGENTS_ANALYSE_CONNUS: frozenset[str] = frozenset({"codex", "antigravity"})
+# Texte fixe : il entre dans la partie de confiance de la consigne, où le message d'erreur (qui peut citer une valeur
+# choisie par le modèle) ouvrirait une injection.
+MOTIF_REESSAI_CONSOLIDATION = (
+    "sortie non conforme au schéma, ou mention d'un agent qui n'a pas participé"
+)
 
 VERDICTS_ARCHITECTE: frozenset[str] = frozenset({"pret", "avec_reserves", "a_reprendre"})
 GRAVITES_CONSTAT: frozenset[str] = frozenset({"bloquant", "important", "mineur"})
@@ -954,7 +960,7 @@ def _consigne_consolidation_analyse(
     cible: dict[str, Any],
     comptes_rendus: list[dict[str, Any]],
     *,
-    motif_reessai: str | None = None,
+    reessai: bool = False,
 ) -> str:
     jeton = secrets.token_hex(16)
     balise_question = f"donnees_question_{jeton}"
@@ -981,9 +987,9 @@ def _consigne_consolidation_analyse(
         "- La liste des agents présents et absents est gérée par le programme : ne parle pas "
         "des agents absents dans `resume`, `constats`, `desaccords` ni `limites`.",
     ]
-    if motif_reessai:
+    if reessai:
         sections.append(
-            f"- CORRECTION EXIGÉE : ta tentative précédente a été refusée ({motif_reessai}). "
+            f"- CORRECTION EXIGÉE : ta tentative précédente a été refusée ({MOTIF_REESSAI_CONSOLIDATION}). "
             "Produis un objet JSON strictement conforme sans mentionner aucun agent absent."
         )
 
@@ -1060,26 +1066,24 @@ def consolider_rapport_analyse(
     En cas de sortie refusée (`SORTIE_ARCHITECTE_INVALIDE`), réessaie une seule fois avant d'échouer.
     """
     presents = {str(cr["agent"]) for cr in comptes_rendus}
-    absents = (
-        set(AGENTS_ANALYSE_CONNUS)
-        | {
-            str(a["agent"])
-            for a in agents_absents
-            if isinstance(a, dict) and a.get("agent")
-        }
-    ) - presents
+    absents = {
+        str(a["agent"]) for a in agents_absents if isinstance(a, dict) and a.get("agent")
+    } - presents
     textes_autorises: list[str] = [question]
     texte_doc = _lire_texte_document_cible(cible, config)
     if texte_doc:
         textes_autorises.append(texte_doc)
 
-    motif_reessai: str | None = None
+    # Le délai couvre les deux tentatives ensemble.
+    delai_total = delai_s if delai_s is not None else config.delai_architecte_s
+    echeance = time.monotonic() + delai_total
+    delai_tentative = delai_total
     for tentative in range(2):
         consigne = _consigne_consolidation_analyse(
             question,
             cible,
             comptes_rendus,
-            motif_reessai=motif_reessai,
+            reessai=tentative > 0,
         )
         try:
             brut = _appeler_claude(
@@ -1089,7 +1093,7 @@ def consolider_rapport_analyse(
                 consigne=consigne,
                 config=config,
                 dossiers_ajoutes=[],
-                delai_s=delai_s,
+                delai_s=delai_tentative,
                 evenement_arret=evenement_arret,
             )
             return valider_sortie_rapport_analyse(
@@ -1101,13 +1105,14 @@ def consolider_rapport_analyse(
         except ErreurArchitecte as exc:
             if exc.code != "SORTIE_ARCHITECTE_INVALIDE":
                 raise
-            if tentative == 0:
-                motif_reessai = exc.message
+            restant = int(echeance - time.monotonic())
+            if tentative == 0 and restant >= 1:
+                delai_tentative = restant
                 continue
             raise ErreurArchitecte(
-                f"Consolidation refusée après un réessai : {exc.message}",
+                f"Consolidation refusée ({tentative + 1} tentative(s)) : {exc.message}",
                 code="SORTIE_ARCHITECTE_INVALIDE",
-                details={**exc.details, "tentatives": 2},
+                details={**exc.details, "tentatives": tentative + 1},
             ) from exc
 
     raise AssertionError("Inatteignable")

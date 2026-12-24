@@ -342,6 +342,14 @@ def filtrer_agents_selon_quotas(
     return retenus, absents, quotas_5h
 
 
+def limite_agent_non_participant(agent: str) -> str:
+    """Phrase ajoutée par le programme quand le rapport cite un agent qui n'a pas participé."""
+    return (
+        f"{agent.capitalize()} n'a pas participé à cette analyse : "
+        "toute confirmation qui lui serait attribuée est à ignorer."
+    )
+
+
 def id_court_commande(commande_id: str) -> str:
     """Dérive un identifiant court déterministe et sans collision pour une commande."""
     return hashlib.sha256(commande_id.encode("utf-8")).hexdigest()[:10]
@@ -606,6 +614,17 @@ def construire_rapport_analyse(
     limites = list(consolidation["limites"])
     if "depot" in cible and LIMITE_ACCES_DEPOT not in limites:
         limites.append(LIMITE_ACCES_DEPOT)
+    # Un agent peut être cité comme sujet sans avoir participé : le programme le dit, quoi qu'affirme le texte du modèle.
+    presents = set(collecte.get("agents_presents", []))
+    textes = [
+        consolidation["resume"],
+        *(c["texte"] for c in consolidation["constats"]),
+        *consolidation["desaccords"],
+        *consolidation["limites"],
+    ]
+    for agent in sorted(AGENTS_ANALYSE_VALIDES - presents):
+        if any(re.search(rf"\b{re.escape(agent)}\b", t, re.IGNORECASE) for t in textes):
+            limites.append(limite_agent_non_participant(agent))
 
     return {
         "schema_version": SCHEMA_RAPPORT_ANALYSE_VERSION,
