@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import re
 import shlex
 import signal
 import subprocess
@@ -21,6 +22,9 @@ from atelier.erreurs import BailPerdu, ConfigurationInvalide, ErreurBranche, Err
 
 SCHEMA_VERIFICATION_VERSION = 1
 TAILLE_SORTIE_MAX = 8000
+_CLE_ENV_RE = re.compile(r"\A[A-Z][A-Z0-9_]{0,31}\Z")
+_MAX_ENV_VARS = 10
+_MAX_VALEUR_ENV = 200
 
 
 @dataclass(frozen=True)
@@ -70,6 +74,39 @@ def tronquer_sortie(texte: str, limite: int = TAILLE_SORTIE_MAX) -> tuple[str, b
     return texte[:debut] + marqueur + texte[-fin:], True
 
 
+def _formater_prefixe_env(env_vars: dict[str, str] | None) -> str:
+    """Valide strictement et quote les variables d'environnement pour `env K1=v1 ...`."""
+    if not env_vars:
+        return ""
+    if not isinstance(env_vars, dict) or len(env_vars) > _MAX_ENV_VARS:
+        raise ErreurVerification(
+            f"Variables d'environnement invalides (au plus {_MAX_ENV_VARS} autorisées)",
+            code="ENV_INVALIDE",
+        )
+    affectations: list[str] = []
+    for cle, valeur in sorted(env_vars.items()):
+        if not isinstance(cle, str) or not _CLE_ENV_RE.fullmatch(cle):
+            raise ErreurVerification(
+                f"Clé d'environnement invalide : {cle!r}",
+                code="ENV_INVALIDE",
+                details={"cle": cle},
+            )
+        if not isinstance(valeur, str) or len(valeur) > _MAX_VALEUR_ENV:
+            raise ErreurVerification(
+                f"Valeur d'environnement invalide pour {cle!r}",
+                code="ENV_INVALIDE",
+                details={"cle": cle},
+            )
+        if any(ord(c) < 32 or 0x7F <= ord(c) <= 0x9F for c in valeur):
+            raise ErreurVerification(
+                f"Caractère de contrôle interdit dans la valeur d'environnement {cle!r}",
+                code="ENV_INVALIDE",
+                details={"cle": cle},
+            )
+        affectations.append(f"{cle}={shlex.quote(valeur)}")
+    return "env " + " ".join(affectations) + " "
+
+
 def executer_enclume(
     *,
     commande_id: str,
@@ -77,6 +114,9 @@ def executer_enclume(
     plan: dict[str, Any],
     head_sha_attendu: str | None = None,
     ref_cible: str | None = None,
+    ref_verif_attendue: str | None = None,
+    env_vars: dict[str, str] | None = None,
+    duree_s_max: int | None = None,
     titre_suffixe: str | None = None,
     lanceur_enclume: Callable[..., Any] | None = None,
     evenement_arret: threading.Event | None = None,
@@ -101,9 +141,20 @@ def executer_enclume(
             details={"depot": depot.nom, "test": nom_test},
         )
     commande_test = depot.tests[nom_test]
+    prefixe_env = _formater_prefixe_env(env_vars)
+    commande_test_eff = f"{prefixe_env}{commande_test}"
+    duree_s_eff = (
+        max(1, min(depot.limites.duree_s, int(duree_s_max)))
+        if duree_s_max is not None
+        else depot.limites.duree_s
+    )
     branche = nom_branche_commande(commande_id)
     ref_source = ref_cible if ref_cible is not None else branche
-    ref_verif = ref_cible if ref_cible is not None else ref_branche_commande(commande_id)
+    ref_verif = (
+        ref_verif_attendue
+        if ref_verif_attendue is not None
+        else (ref_cible if ref_cible is not None else ref_branche_commande(commande_id))
+    )
 
     if head_sha_attendu is not None:
         sha_actuel = resoudre_ref(depot.chemin, ref_verif)
@@ -145,9 +196,9 @@ def executer_enclume(
                     code="VOISIN_HEAD_INTROUVABLE",
                     details={"depot": depot.nom, "voisin": nom_voisin, "chemin": str(voisin.chemin)},
                 ) from exc
-        commande_enclume = f"cd {shlex.quote(depot.nom)} && {commande_test}"
+        commande_enclume = f"cd {shlex.quote(depot.nom)} && {commande_test_eff}"
     else:
-        commande_enclume = commande_test
+        commande_enclume = commande_test_eff
 
     client_enclume = _importer_client_enclume()
     cls_source = client_enclume[0] if client_enclume is not None else SourceEnclume
@@ -162,7 +213,7 @@ def executer_enclume(
             "image": depot.image,
             "reseau": depot.reseau,
             "limites": {
-                "duree_s": depot.limites.duree_s,
+                "duree_s": duree_s_eff,
                 "memoire_mo": depot.limites.memoire_mo,
                 "cpus": depot.limites.cpus,
             },
@@ -200,7 +251,7 @@ def executer_enclume(
             commande=commande_enclume,
             image=depot.image,
             reseau=depot.reseau,
-            duree_s=depot.limites.duree_s,
+            duree_s=duree_s_eff,
             memoire_mo=depot.limites.memoire_mo,
             cpus=depot.limites.cpus,
             titre=titre_mission,
@@ -215,7 +266,7 @@ def executer_enclume(
             "image": depot.image,
             "reseau": depot.reseau,
             "limites": {
-                "duree_s": depot.limites.duree_s,
+                "duree_s": duree_s_eff,
                 "memoire_mo": depot.limites.memoire_mo,
                 "cpus": depot.limites.cpus,
             },
@@ -264,7 +315,7 @@ def executer_enclume(
         "image": depot.image,
         "reseau": depot.reseau,
         "limites": {
-            "duree_s": depot.limites.duree_s,
+            "duree_s": duree_s_eff,
             "memoire_mo": depot.limites.memoire_mo,
             "cpus": depot.limites.cpus,
         },
@@ -298,6 +349,7 @@ def executer_banc(
     lanceur_banc: Callable[..., dict[str, Any]] | None = None,
     evenement_arret: threading.Event | None = None,
     limite_sortie: int = TAILLE_SORTIE_MAX,
+    delai_s_max: int | None = None,
 ) -> dict[str, Any]:
     """Compare le champion actuel à `atelier/<id>` via le Banc si une cartouche est déclarée."""
     if depot.cartouche is None:
@@ -410,7 +462,11 @@ def executer_banc(
     t_out.start()
     t_err.start()
 
-    delai_s = depot.limites.duree_s
+    delai_s = (
+        max(1, min(depot.limites.duree_s, int(delai_s_max)))
+        if delai_s_max is not None
+        else depot.limites.duree_s
+    )
     echeance = time.monotonic() + delai_s
     try:
         while proc.poll() is None:

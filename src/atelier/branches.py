@@ -194,19 +194,14 @@ def branche_existe(depot: Path, ref: str) -> bool:
     return res.returncode == 0
 
 
-def creer_branche_commande(
+def _creer_branche_cible(
     depot: Path,
-    commande_id: str,
+    nom: str,
+    ref: str,
     *,
     base_sha: str | None = None,
 ) -> tuple[str, str]:
-    """Crée `atelier/<id>` à la tête attendue, ou vérifie strictement la ref préexistante.
-
-    Une branche déjà présente n'est idempotente que si elle pointe exactement sur `base_sha`
-    (ou la tête de `main` par défaut). Elle n'est jamais adoptée silencieusement.
-    """
-    nom = nom_branche_commande(commande_id)
-    ref = ref_branche_commande(commande_id)
+    _valider_ref_git(ref)
     sha_cible = resoudre_ref(depot, base_sha) if base_sha else tete_main(depot)
     if branche_existe(depot, ref):
         sha_actuel = resoudre_ref(depot, ref)
@@ -231,6 +226,41 @@ def creer_branche_commande(
             details={"branche": nom, "base_sha": sha_cible, "stderr": res.stderr.strip()},
         )
     return nom, sha_cible
+
+
+def creer_branche_commande(
+    depot: Path,
+    commande_id: str,
+    *,
+    base_sha: str | None = None,
+) -> tuple[str, str]:
+    """Crée `atelier/<id>` à la tête attendue, ou vérifie strictement la ref préexistante.
+
+    Une branche déjà présente n'est idempotente que si elle pointe exactement sur `base_sha`
+    (ou la tête de `main` par défaut). Elle n'est jamais adoptée silencieusement.
+    """
+    return _creer_branche_cible(
+        depot,
+        nom_branche_commande(commande_id),
+        ref_branche_commande(commande_id),
+        base_sha=base_sha,
+    )
+
+
+def creer_branche_etude(
+    depot: Path,
+    commande_id: str,
+    variante: str,
+    *,
+    base_sha: str,
+) -> tuple[str, str]:
+    """Crée la branche temporaire locale `etude/<id>/<variante>` depuis `base_sha`."""
+    return _creer_branche_cible(
+        depot,
+        nom_branche_etude(commande_id, variante),
+        ref_branche_etude(commande_id, variante),
+        base_sha=base_sha,
+    )
 
 
 def verifier_descendance(depot: Path, sha_ancetre: str, ref_descendant: str) -> None:
@@ -413,20 +443,17 @@ def verifier_fichiers_autorises(
         )
 
 
-def avancer_branche_commande(
+def _avancer_branche_cible(
     depot: Path,
-    commande_id: str,
+    nom: str,
+    ref_cmd: str,
     *,
     ancien_sha_attendu: str,
     nouvelle_ref: str | None,
     fichiers_autorises: list[str],
 ) -> ResultatAvanceBranche:
-    """Vérifie descendance et périmètre puis avance `atelier/<id>` par `git update-ref` CAS."""
-    nom = nom_branche_commande(commande_id)
-    ref_cmd = ref_branche_commande(commande_id)
-
+    _valider_ref_git(ref_cmd)
     if nouvelle_ref is None:
-        # Aucun changement produit : vérifier que la tête n'a pas bougé entre-temps
         res = _git(depot, ["update-ref", ref_cmd, ancien_sha_attendu, ancien_sha_attendu])
         if res.returncode != 0:
             raise ErreurBranche(
@@ -446,7 +473,6 @@ def avancer_branche_commande(
     modifies, symlinks = fichiers_modifies_et_modes(depot, ancien_sha_attendu, nouveau_sha)
     verifier_fichiers_autorises(modifies, fichiers_autorises, liens_symboliques=symlinks)
 
-    # Avance atomique par comparaison-échange sur l'ancienne valeur attendue
     res = _git(depot, ["update-ref", ref_cmd, nouveau_sha, ancien_sha_attendu])
     if res.returncode != 0:
         raise ErreurBranche(
@@ -465,4 +491,43 @@ def avancer_branche_commande(
         ancien_sha=ancien_sha_attendu,
         nouveau_sha=nouveau_sha,
         fichiers_modifies=tuple(modifies),
+    )
+
+
+def avancer_branche_commande(
+    depot: Path,
+    commande_id: str,
+    *,
+    ancien_sha_attendu: str,
+    nouvelle_ref: str | None,
+    fichiers_autorises: list[str],
+) -> ResultatAvanceBranche:
+    """Vérifie descendance et périmètre puis avance `atelier/<id>` par `git update-ref` CAS."""
+    return _avancer_branche_cible(
+        depot,
+        nom_branche_commande(commande_id),
+        ref_branche_commande(commande_id),
+        ancien_sha_attendu=ancien_sha_attendu,
+        nouvelle_ref=nouvelle_ref,
+        fichiers_autorises=fichiers_autorises,
+    )
+
+
+def avancer_branche_etude(
+    depot: Path,
+    commande_id: str,
+    variante: str,
+    *,
+    ancien_sha_attendu: str,
+    nouvelle_ref: str | None,
+    fichiers_autorises: list[str],
+) -> ResultatAvanceBranche:
+    """Vérifie descendance et périmètre puis avance `etude/<id>/<variante>` par CAS."""
+    return _avancer_branche_cible(
+        depot,
+        nom_branche_etude(commande_id, variante),
+        ref_branche_etude(commande_id, variante),
+        ancien_sha_attendu=ancien_sha_attendu,
+        nouvelle_ref=nouvelle_ref,
+        fichiers_autorises=fichiers_autorises,
     )

@@ -20,7 +20,9 @@ Forge, vérification dans l'Enclume, acceptation par Massi (Touch ID). Conceptio
 - `atelier.signature` : signature Touch ID de la décision d'acceptation dans l'espace de noms `forge-atelier` via le signataire configuré (`~/.local/bin/forge-signer -Y sign -U -n forge-atelier -f <clé publique>`, délai 60 s, groupe de processus tué au délai) sur le JSON canonique sans saut de ligne final, et vérification par `ssh-keygen -Y verify -n forge-atelier -O verify-time=…` avec un `allowed_signers` construit depuis `config.toml`.
 - `atelier.acceptation` : acceptation transactionnelle sous verrou par dépôt et bail : vérification `livree` et tête de `atelier/<id>` = `head_sha` livré avant signature, signature Touch ID, worktree temporaire (`git fetch origin main`, `git merge --no-ff --no-commit`, commit de fusion `<titre> (<id>)`), retest dans l'Enclume du commit exact, push explicite `<merge_sha>:refs/heads/main`, gestion des conflits (`conflit`), pannes réseau (`push_en_attente` + `reessayer`), mise à jour conditionnelle du `main` local (seulement s'il était sur `base`), et reprise exacte sur bail expiré via `passes/<n>/intention_integration.json` (avec vérification préalable du remote).
 - `atelier.registre` : inscription de chaque transition au registre chaîné des Archives avec les empreintes SHA-256 des documents (`commande.json`, `demande.md`, `spec.md`, `plan.json`, `mesures.json`, `passes/**`), plus `merge_sha` et la signature d'acceptation sur `acceptee`.
-- `atelier.noyau` et `atelier._travailleur` : façade métier complète (`commander`, `etat`, `valider_spec`, `corriger_spec`, `lancer_fabrication`, `verifier_commande`, `accepter`, `renvoyer`, `abandonner`, `reessayer`, `reprendre`).
+- `atelier.analyse` : analyse croisée en lecture seule par plusieurs agents en parallèle (`ia-delegue --lecture`), filtrage par quotas (70 %), consolidation confinée sans `--add-dir` et rapport ordonné (`rapport.json` et `rapport.md`).
+- `atelier.etude` : études expérimentales : plan proposé par l'architecte confiné (dépôt cible seul), validé par Massi et figé par son empreinte SHA-256, fabrication et relecture des variantes sur branches temporaires locales `etude/<id>/<variante>` (jamais fusionnées ni poussées) depuis `base_sha`, exécutions séquentielles dans l'Enclume (plafonds durs 20 exécutions et 60 minutes persistés à la reprise, variables d'environnement validées et quotées par `shlex.quote`, comparaison au Banc si cartouche déclarée), puis rapport structuré et tableau brut (`rapport.json` et `rapport.md`).
+- `atelier.noyau` et `atelier._travailleur` : façade métier complète (`commander`, `commander_analyse`, `commander_etude`, `etat`, `valider_spec`, `corriger_spec`, `valider_plan_etude`, `corriger_plan_etude`, `lancer_fabrication`, `verifier_commande`, `accepter`, `renvoyer`, `abandonner`, `reessayer`, `reprendre`, `classer`).
 - `atelier.interface` : API Python pure et sérialisable en JSON (`version_api: 1`) destinée au Trône, sans aucune dépendance au Trône.
 - `atelier.__main__` : commande CLI `atelier` (sortie lisible en français et `--json` versionné pour le Trône).
 
@@ -109,39 +111,50 @@ Le premier paramètre `cfg` accepte un objet `atelier.Config`, un chemin (`Path`
   - `passes_count`, `branche`, `head_sha`, `merge_sha`, `merge_sha_en_attente`, `motif_attente`, `motif_echec`, `etape_interrompue`
 - `commande(cfg, commande_id)` : renvoie le détail complet d'une commande :
   - tous les champs résumés + `commande` (`commande.json` complet)
-  - `demande` (`demande.md`), `spec` (`spec.md` ou `None`), `plan` (`plan.json` ou `None`)
+  - `demande` (`demande.md`), `spec` (`spec.md` ou `None`), `plan` (`plan.json` ou `None`), `plan_etude` (`plan_etude.json` ou `None`), `plan_etude_markdown` (`plan_etude.md` ou `None`)
   - `passes` (liste ordonnée : `numero`, `plan`, `etat_passe`, `verification`, `livraison`, `livraison_markdown`, `signature`, `intention_integration`)
-  - `livraison` (dernière carte `livraison.json` ou `None`)
+  - `livraison` (dernière carte `livraison.json` ou `None`), `rapport_json` (`rapport.json` ou `None`), `rapport_markdown` (`rapport.md` ou `None`)
   - `mesures` (`mesures.json` ou calcul à la volée), `journal` (`journal.jsonl`)
+- `rapport(cfg, commande_id)` : renvoie `donnees` = `{"markdown": str, "json": dict}` pour une analyse ou une étude dont le rapport est produit.
 - `mesures_globales(cfg)` : agrégation globale (`total`, `taux_echec`, `taux_accepte_premier_passage`, `duree_totale_mediane_s`, `duree_totale_p90_s`, `duree_par_etat_mediane_s`, `duree_par_etat_p90_s`, `jetons_par_agent_total`).
 
 ### Actions
 
 Toutes les actions acceptent `revision` (comparaison-échange) et `cle_idempotence` (`<id>:<révision>:<action>`) :
 
-- `commander(cfg, depot, titre, *, texte=None, idee=None, rapide=False, cle_idempotence=None, lancer_travailleur=True)`
+- `commander(cfg, depot, titre, *, texte=None, idee=None, rapide=False, conversation_id=None, cle_idempotence=None, lancer_travailleur=True)`
+- `commander_analyse(cfg, question, cible, *, agents=None, conversation_id=None, cle_idempotence=None, lancer_travailleur=True)`
+- `commander_etude(cfg, question, depot, *, conversation_id=None, cle_idempotence=None, lancer_travailleur=True)`
 - `valider_spec(cfg, commande_id, *, revision=None, cle_idempotence=None)`
 - `corriger_spec(cfg, commande_id, remarque, *, revision=None, cle_idempotence=None, lancer_travailleur=True)`
+- `valider_plan_etude(cfg, commande_id, *, revision=None, cle_idempotence=None, lancer_travailleur=True)`
+- `corriger_plan_etude(cfg, commande_id, remarque, *, revision=None, cle_idempotence=None, lancer_travailleur=True)`
 - `lancer_fabrication(cfg, commande_id, *, revision=None, cle_idempotence=None, lancer_travailleur=True)`
 - `accepter(cfg, commande_id, *, revision=None, cle_idempotence=None, lanceur_enclume=None, lancer_travailleur=False)`
 - `renvoyer(cfg, commande_id, remarque, *, revision=None, cle_idempotence=None)`
 - `abandonner(cfg, commande_id, *, motif=None, revision=None, cle_idempotence=None)`
 - `reessayer(cfg, commande_id, *, revision=None, cle_idempotence=None, lancer_travailleur=True)`
 - `reprendre(cfg, commande_id, *, revision=None, cle_idempotence=None, lancer_travailleur=True, lanceur_enclume=None)`
+- `classer(cfg, commande_id, *, revision=None, cle_idempotence=None)`
 
 ## Commande `atelier`
 
 ```bash
 atelier commander --depot trone --titre "Zone Commandes" --texte "..." [--rapide] [--attendre] [--json]
+atelier analyser --question "..." (--depot D [--chemin C ...] | --document P) [--agent A ...] [--attendre] [--json]
+atelier etudier --depot trone --question "..." [--conversation-id ID] [--cle-idempotence CLE] [--attendre] [--json]
 atelier etat [id] [--json]
 atelier valider-spec <id> [--revision N] [--cle-idempotence CLE] [--json]
 atelier corriger-spec <id> --remarque "..." [--attendre] [--json]
+atelier valider-plan-etude <id> [--revision N] [--cle-idempotence CLE] [--attendre] [--json]
+atelier corriger-plan-etude <id> --remarque "..." [--revision N] [--cle-idempotence CLE] [--attendre] [--json]
 atelier fabriquer <id> [--revision N] [--cle-idempotence CLE] [--attendre] [--json]
 atelier accepter <id> [--revision N] [--cle-idempotence CLE] [--json]
 atelier renvoyer <id> --remarque "..." [--revision N] [--cle-idempotence CLE] [--json]
 atelier abandonner <id> [--motif "..."] [--json]
 atelier reessayer <id> [--revision N] [--cle-idempotence CLE] [--attendre] [--json]
 atelier reprendre <id> [--revision N] [--cle-idempotence CLE] [--attendre] [--json]
+atelier classer <id> [--revision N] [--cle-idempotence CLE] [--json]
 ```
 
 ## Tests
