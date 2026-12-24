@@ -10,7 +10,7 @@ from typing import Any
 from atelier import noyau
 from atelier.config import Config, charger_config
 from atelier.erreurs import ConfigurationInvalide, ErreurAtelier
-from atelier.etats import Etat
+from atelier.etats import NATURE_DEFAUT, Etat
 from atelier.mesures import aggreger_mesures, calculer_mesures_commande
 from atelier.stockage import dossier_de_commande, lire_journal
 
@@ -28,6 +28,13 @@ _PROCHAINE_ACTION_MASSI: dict[str, str | None] = {
     Etat.INTEGRATION.value: None,
     Etat.PUSH_EN_ATTENTE.value: "reessayer",
     Etat.CONFLIT.value: "reessayer",
+    Etat.ANALYSE_EN_COURS.value: None,
+    Etat.ETUDE_PLAN_EN_COURS.value: None,
+    Etat.ETUDE_PLAN_PROPOSE.value: "valider_plan_etude",
+    Etat.ETUDE_FABRICATION.value: None,
+    Etat.ETUDE_EXECUTION.value: None,
+    Etat.RAPPORT_EN_COURS.value: None,
+    Etat.RAPPORT_PRET.value: "lire_rapport",
     Etat.INTERROMPUE.value: "reprendre",
     Etat.ECHEC.value: "reessayer",
     Etat.ACCEPTEE.value: None,
@@ -46,6 +53,13 @@ _ACTIONS_POSSIBLES: dict[str, tuple[str, ...]] = {
     Etat.INTEGRATION.value: (),
     Etat.PUSH_EN_ATTENTE.value: ("reessayer", "abandonner"),
     Etat.CONFLIT.value: ("reessayer", "abandonner"),
+    Etat.ANALYSE_EN_COURS.value: ("abandonner",),
+    Etat.ETUDE_PLAN_EN_COURS.value: ("abandonner",),
+    Etat.ETUDE_PLAN_PROPOSE.value: ("valider_plan_etude", "corriger_plan_etude", "abandonner"),
+    Etat.ETUDE_FABRICATION.value: ("abandonner",),
+    Etat.ETUDE_EXECUTION.value: ("abandonner",),
+    Etat.RAPPORT_EN_COURS.value: (),
+    Etat.RAPPORT_PRET.value: ("lire_rapport", "classer"),
     Etat.INTERROMPUE.value: ("reprendre", "abandonner"),
     Etat.ECHEC.value: ("reessayer", "abandonner"),
     Etat.ACCEPTEE.value: (),
@@ -82,14 +96,20 @@ def _resoudre_config(cfg: Config | Path | str | None) -> Config:
     )
 
 
-def prochaine_action_massi(etat: str) -> str | None:
+def prochaine_action_massi(etat: str, *, classee: bool = False) -> str | None:
     """Renvoie la prochaine action attendue de Massi pour l'état donné, ou `None`."""
-    return _PROCHAINE_ACTION_MASSI.get(str(etat))
+    etat_val = str(etat)
+    if etat_val == Etat.RAPPORT_PRET.value and classee:
+        return None
+    return _PROCHAINE_ACTION_MASSI.get(etat_val)
 
 
-def actions_possibles(etat: str) -> list[str]:
+def actions_possibles(etat: str, *, classee: bool = False) -> list[str]:
     """Renvoie la liste ordonnée des actions disponibles pour Massi dans l'état donné."""
-    return list(_ACTIONS_POSSIBLES.get(str(etat), ()))
+    etat_val = str(etat)
+    if etat_val == Etat.RAPPORT_PRET.value and classee:
+        return ["lire_rapport"]
+    return list(_ACTIONS_POSSIBLES.get(etat_val, ()))
 
 
 def depuis_quand(cmd: dict[str, Any]) -> str | None:
@@ -109,18 +129,22 @@ def depuis_quand(cmd: dict[str, Any]) -> str | None:
 def resumer_commande(cmd: dict[str, Any]) -> dict[str, Any]:
     """Construit l'entrée résumée JSON d'une commande pour `commandes(cfg)`."""
     etat_val = str(cmd["etat"])
+    est_classee = bool(cmd.get("classee", False))
     return {
         "id": str(cmd["id"]),
         "titre": str(cmd["titre"]),
         "depot": str(cmd["depot"]),
+        "nature": str(cmd.get("nature") or NATURE_DEFAUT.value),
+        "conversation_id": cmd.get("conversation_id"),
+        "classee": est_classee,
         "voie": str(cmd["voie"]),
         "etat": etat_val,
         "revision": int(cmd["revision"]),
         "depuis": depuis_quand(cmd),
         "cree_le": cmd.get("cree_le"),
         "modifie_le": cmd.get("modifie_le"),
-        "prochaine_action_massi": prochaine_action_massi(etat_val),
-        "actions_possibles": actions_possibles(etat_val),
+        "prochaine_action_massi": prochaine_action_massi(etat_val, classee=est_classee),
+        "actions_possibles": actions_possibles(etat_val, classee=est_classee),
         "passes_count": int(cmd.get("passes_count", 0)),
         "branche": cmd.get("branche"),
         "head_sha": cmd.get("head_sha"),
@@ -206,6 +230,9 @@ def _construire_detail_commande(config: Config, cmd: dict[str, Any]) -> dict[str
         depot = config.depots.get(str(cmd["depot"]))
         mesures = calculer_mesures_commande(cmd, dossier, depot=depot)
 
+    rapport_json = _lire_json_si_present(dossier / "rapport.json")
+    rapport_md = _lire_texte_si_present(dossier / "rapport.md")
+
     journal = lire_journal(dossier)
     resume = resumer_commande(cmd)
     return {
@@ -216,6 +243,8 @@ def _construire_detail_commande(config: Config, cmd: dict[str, Any]) -> dict[str
         "plan": plan,
         "passes": passes,
         "livraison": livraison,
+        "rapport_json": rapport_json,
+        "rapport_markdown": rapport_md,
         "mesures": mesures,
         "journal": journal,
     }
@@ -255,6 +284,27 @@ def commande(cfg: Config | Path | str | None, commande_id: str) -> dict[str, Any
     return _executer_api(_run)
 
 
+def rapport(cfg: Config | Path | str | None, commande_id: str) -> dict[str, Any]:
+    """Renvoie le rapport d'une commande (`donnees`: `{"markdown": str, "json": dict}`)."""
+
+    def _run() -> dict[str, Any]:
+        config = _resoudre_config(cfg)
+        cmd = noyau.etat(commande_id, config=config)
+        assert isinstance(cmd, dict)
+        dossier = dossier_de_commande(config.dossier_commandes, str(cmd["id"]))
+        md = _lire_texte_si_present(dossier / "rapport.md")
+        donnees_json = _lire_json_si_present(dossier / "rapport.json")
+        if md is None or donnees_json is None:
+            raise ErreurAtelier(
+                f"Rapport indisponible pour la commande {commande_id}",
+                code="RAPPORT_INDISPONIBLE",
+                details={"commande_id": commande_id, "etat": cmd["etat"]},
+            )
+        return {"markdown": md, "json": donnees_json}
+
+    return _executer_api(_run)
+
+
 def mesures_globales(cfg: Config | Path | str | None = None) -> dict[str, Any]:
     """Renvoie l'agrégation globale des mesures (médiane, 90e centile, taux d'échec)."""
 
@@ -287,6 +337,7 @@ def commander(
     texte: str | None = None,
     idee: str | None = None,
     rapide: bool = False,
+    conversation_id: str | None = None,
     cle_idempotence: str | None = None,
     lancer_travailleur: bool = True,
 ) -> dict[str, Any]:
@@ -300,6 +351,34 @@ def commander(
             texte=texte,
             idee=idee,
             rapide=rapide,
+            conversation_id=conversation_id,
+            config=config,
+            cle_idempotence=cle_idempotence,
+            lancer_travailleur=lancer_travailleur,
+        )
+
+    return _executer_api(_run)
+
+
+def commander_analyse(
+    cfg: Config | Path | str | None,
+    question: str,
+    cible: dict[str, Any],
+    *,
+    agents: list[str] | None = None,
+    conversation_id: str | None = None,
+    cle_idempotence: str | None = None,
+    lancer_travailleur: bool = True,
+) -> dict[str, Any]:
+    """Crée une commande d'analyse croisée."""
+
+    def _run() -> dict[str, Any]:
+        config = _resoudre_config(cfg)
+        return noyau.commander_analyse(
+            question,
+            cible,
+            agents=agents,
+            conversation_id=conversation_id,
             config=config,
             cle_idempotence=cle_idempotence,
             lancer_travailleur=lancer_travailleur,
@@ -491,6 +570,27 @@ def reprendre(
             cle_idempotence=cle_idempotence,
             lancer_travailleur=lancer_travailleur,
             lanceur_enclume=lanceur_enclume,
+        )
+
+    return _executer_api(_run)
+
+
+def classer(
+    cfg: Config | Path | str | None,
+    commande_id: str,
+    *,
+    revision: int | None = None,
+    cle_idempotence: str | None = None,
+) -> dict[str, Any]:
+    """Classe une commande dont le rapport est prêt (`rapport_pret`, idempotent)."""
+
+    def _run() -> dict[str, Any]:
+        config = _resoudre_config(cfg)
+        return noyau.classer(
+            commande_id,
+            config=config,
+            revision=revision,
+            cle_idempotence=cle_idempotence,
         )
 
     return _executer_api(_run)

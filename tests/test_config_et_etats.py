@@ -13,8 +13,12 @@ from atelier.etats import (
     ETATS_ACTIFS,
     ETATS_FINAUX,
     ETATS_INITIAUX,
+    ETATS_INITIAUX_PAR_NATURE,
+    ETATS_PAR_NATURE,
+    NATURE_DEFAUT,
     TRANSITIONS,
     Etat,
+    Nature,
     transition_autorisee,
     transitions_possibles,
     valider_transition,
@@ -545,7 +549,7 @@ unit = "pytest -q"
 
 class TestEtats:
     def test_table_transitions_identique_conception_et_additif(self) -> None:
-        """La table du code doit être strictement identique à la conception + additif 2026-12-18."""
+        """La table du code doit être strictement identique à la conception, additif et plan L1."""
         attendue: dict[Etat, frozenset[Etat]] = {
             Etat.SPEC_EN_COURS: frozenset(
                 {Etat.SPEC_PROPOSEE, Etat.ECHEC, Etat.INTERROMPUE, Etat.ANNULATION_DEMANDEE}
@@ -582,6 +586,27 @@ class TestEtats:
                 {Etat.ACCEPTEE, Etat.CONFLIT, Etat.ECHEC, Etat.ABANDONNEE}
             ),
             Etat.CONFLIT: frozenset({Etat.EN_ATTENTE, Etat.ABANDONNEE}),
+            Etat.ANALYSE_EN_COURS: frozenset(
+                {Etat.RAPPORT_EN_COURS, Etat.ECHEC, Etat.INTERROMPUE, Etat.ANNULATION_DEMANDEE}
+            ),
+            Etat.ETUDE_PLAN_EN_COURS: frozenset(
+                {Etat.ETUDE_PLAN_PROPOSE, Etat.ECHEC, Etat.INTERROMPUE, Etat.ANNULATION_DEMANDEE}
+            ),
+            Etat.ETUDE_PLAN_PROPOSE: frozenset(
+                {
+                    Etat.ETUDE_FABRICATION,
+                    Etat.ETUDE_EXECUTION,
+                    Etat.ETUDE_PLAN_EN_COURS,
+                    Etat.ABANDONNEE,
+                }
+            ),
+            Etat.ETUDE_FABRICATION: frozenset(
+                {Etat.ETUDE_EXECUTION, Etat.ECHEC, Etat.INTERROMPUE, Etat.ANNULATION_DEMANDEE}
+            ),
+            Etat.ETUDE_EXECUTION: frozenset(
+                {Etat.RAPPORT_EN_COURS, Etat.ECHEC, Etat.INTERROMPUE, Etat.ANNULATION_DEMANDEE}
+            ),
+            Etat.RAPPORT_EN_COURS: frozenset({Etat.RAPPORT_PRET, Etat.ECHEC, Etat.INTERROMPUE}),
             Etat.INTERROMPUE: frozenset(
                 {
                     Etat.SPEC_EN_COURS,
@@ -589,27 +614,61 @@ class TestEtats:
                     Etat.EN_FABRICATION,
                     Etat.VERIFICATION,
                     Etat.INTEGRATION,
+                    Etat.ANALYSE_EN_COURS,
+                    Etat.ETUDE_PLAN_EN_COURS,
+                    Etat.ETUDE_FABRICATION,
+                    Etat.ETUDE_EXECUTION,
+                    Etat.RAPPORT_EN_COURS,
                     Etat.ABANDONNEE,
                 }
             ),
             Etat.ECHEC: frozenset(
-                {Etat.EN_ATTENTE, Etat.SPEC_EN_COURS, Etat.PLAN_EN_COURS, Etat.ABANDONNEE}
+                {
+                    Etat.EN_ATTENTE,
+                    Etat.SPEC_EN_COURS,
+                    Etat.PLAN_EN_COURS,
+                    Etat.ANALYSE_EN_COURS,
+                    Etat.ETUDE_PLAN_EN_COURS,
+                    Etat.ETUDE_FABRICATION,
+                    Etat.ETUDE_EXECUTION,
+                    Etat.RAPPORT_EN_COURS,
+                    Etat.ABANDONNEE,
+                }
             ),
             Etat.ACCEPTEE: frozenset(),
             Etat.ABANDONNEE: frozenset(),
+            Etat.RAPPORT_PRET: frozenset(),
         }
         assert TRANSITIONS == attendue
 
     def test_tous_les_etats_presents_dans_la_table(self) -> None:
         assert set(TRANSITIONS.keys()) == set(Etat)
-        assert ETATS_INITIAUX == {Etat.SPEC_EN_COURS, Etat.PLAN_EN_COURS}
-        assert ETATS_FINAUX == {Etat.ACCEPTEE, Etat.ABANDONNEE}
+        assert NATURE_DEFAUT == Nature.MODIFICATION
+        assert ETATS_INITIAUX == {
+            Etat.SPEC_EN_COURS,
+            Etat.PLAN_EN_COURS,
+            Etat.ANALYSE_EN_COURS,
+            Etat.ETUDE_PLAN_EN_COURS,
+        }
+        assert ETATS_INITIAUX_PAR_NATURE == {
+            Nature.MODIFICATION: frozenset({Etat.SPEC_EN_COURS, Etat.PLAN_EN_COURS}),
+            Nature.ANALYSE: frozenset({Etat.ANALYSE_EN_COURS}),
+            Nature.ETUDE: frozenset({Etat.ETUDE_PLAN_EN_COURS}),
+        }
+        assert ETATS_FINAUX == {Etat.ACCEPTEE, Etat.ABANDONNEE, Etat.RAPPORT_PRET}
         for etat_final in ETATS_FINAUX:
             assert TRANSITIONS[etat_final] == frozenset()
         assert ETATS_ACTIFS.issubset(set(Etat))
+        assert Etat.ANALYSE_EN_COURS in ETATS_ACTIFS
+        assert Etat.ETUDE_PLAN_EN_COURS in ETATS_ACTIFS
+        assert Etat.ETUDE_FABRICATION in ETATS_ACTIFS
+        assert Etat.ETUDE_EXECUTION in ETATS_ACTIFS
+        assert Etat.RAPPORT_EN_COURS in ETATS_ACTIFS
+        assert Etat.ETUDE_PLAN_PROPOSE not in ETATS_ACTIFS
+        assert Etat.RAPPORT_PRET not in ETATS_ACTIFS
 
     def test_chaque_transition_exhaustive(self) -> None:
-        """Teste les 15 x 15 paires (source, cible) : permises acceptées, absentes refusées."""
+        """Teste toutes les paires (source, cible) : permises acceptées, absentes refusées."""
         for source in Etat:
             autorisees = transitions_possibles(source)
             assert autorisees == TRANSITIONS[source]
@@ -625,6 +684,94 @@ class TestEtats:
                     assert exc.value.code == "TRANSITION_INTERDITE"
                     assert exc.value.details["source"] == source.value
                     assert exc.value.details["cible"] == cible.value
+
+    def test_transitions_orchestrations_exhaustives(self) -> None:
+        """Chaque couple (état, état) des orchestrations autorisé ou refusé selon la table."""
+        table_orchestrations: dict[Etat, frozenset[Etat]] = {
+            Etat.ANALYSE_EN_COURS: frozenset(
+                {Etat.RAPPORT_EN_COURS, Etat.ECHEC, Etat.INTERROMPUE, Etat.ANNULATION_DEMANDEE}
+            ),
+            Etat.ETUDE_PLAN_EN_COURS: frozenset(
+                {Etat.ETUDE_PLAN_PROPOSE, Etat.ECHEC, Etat.INTERROMPUE, Etat.ANNULATION_DEMANDEE}
+            ),
+            Etat.ETUDE_PLAN_PROPOSE: frozenset(
+                {
+                    Etat.ETUDE_FABRICATION,
+                    Etat.ETUDE_EXECUTION,
+                    Etat.ETUDE_PLAN_EN_COURS,
+                    Etat.ABANDONNEE,
+                }
+            ),
+            Etat.ETUDE_FABRICATION: frozenset(
+                {Etat.ETUDE_EXECUTION, Etat.ECHEC, Etat.INTERROMPUE, Etat.ANNULATION_DEMANDEE}
+            ),
+            Etat.ETUDE_EXECUTION: frozenset(
+                {Etat.RAPPORT_EN_COURS, Etat.ECHEC, Etat.INTERROMPUE, Etat.ANNULATION_DEMANDEE}
+            ),
+            Etat.RAPPORT_EN_COURS: frozenset({Etat.RAPPORT_PRET, Etat.ECHEC, Etat.INTERROMPUE}),
+            Etat.RAPPORT_PRET: frozenset(),
+        }
+        for source, cibles_ok in table_orchestrations.items():
+            for cible in Etat:
+                if cible in cibles_ok:
+                    assert transition_autorisee(source, cible) is True
+                    assert valider_transition(source, cible) == (source, cible)
+                else:
+                    assert transition_autorisee(source, cible) is False
+                    with pytest.raises(TransitionInterdite) as exc:
+                        valider_transition(source, cible)
+                    assert exc.value.code == "TRANSITION_INTERDITE"
+
+        # Vérification exhaustive par nature sur l'ensemble des paires (source, cible)
+        for nature in Nature:
+            etats_nat = ETATS_PAR_NATURE[nature]
+            for source in Etat:
+                attendues = (
+                    TRANSITIONS[source] & etats_nat if source in etats_nat else frozenset()
+                )
+                assert transitions_possibles(source, nature=nature) == attendues
+                for cible in Etat:
+                    if cible in attendues:
+                        assert transition_autorisee(source, cible, nature=nature) is True
+                        assert valider_transition(source, cible, nature=nature) == (source, cible)
+                    else:
+                        assert transition_autorisee(source, cible, nature=nature) is False
+                        with pytest.raises(TransitionInterdite) as exc:
+                            valider_transition(source, cible, nature=nature)
+                        assert exc.value.code == "TRANSITION_INTERDITE"
+
+    def test_transition_entre_natures_refusee(self) -> None:
+        """Une transition d'une nature vers un état d'une autre nature lève TransitionInterdite."""
+        cas_interdits: list[tuple[Nature, Etat, Etat]] = [
+            # Depuis un état commun (INTERROMPUE / ECHEC) vers une autre nature
+            (Nature.MODIFICATION, Etat.INTERROMPUE, Etat.ANALYSE_EN_COURS),
+            (Nature.MODIFICATION, Etat.INTERROMPUE, Etat.ETUDE_PLAN_EN_COURS),
+            (Nature.MODIFICATION, Etat.INTERROMPUE, Etat.RAPPORT_EN_COURS),
+            (Nature.MODIFICATION, Etat.ECHEC, Etat.ANALYSE_EN_COURS),
+            (Nature.MODIFICATION, Etat.ECHEC, Etat.ETUDE_EXECUTION),
+            (Nature.ANALYSE, Etat.INTERROMPUE, Etat.SPEC_EN_COURS),
+            (Nature.ANALYSE, Etat.INTERROMPUE, Etat.ETUDE_FABRICATION),
+            (Nature.ANALYSE, Etat.ECHEC, Etat.EN_ATTENTE),
+            (Nature.ANALYSE, Etat.ECHEC, Etat.ETUDE_PLAN_EN_COURS),
+            (Nature.ETUDE, Etat.INTERROMPUE, Etat.ANALYSE_EN_COURS),
+            (Nature.ETUDE, Etat.INTERROMPUE, Etat.EN_FABRICATION),
+            (Nature.ETUDE, Etat.ECHEC, Etat.SPEC_EN_COURS),
+            (Nature.ETUDE, Etat.ECHEC, Etat.ANALYSE_EN_COURS),
+            # État source incompatible avec la nature
+            (Nature.MODIFICATION, Etat.RAPPORT_EN_COURS, Etat.RAPPORT_PRET),
+            (Nature.ETUDE, Etat.ANALYSE_EN_COURS, Etat.RAPPORT_EN_COURS),
+            (Nature.ANALYSE, Etat.ETUDE_PLAN_PROPOSE, Etat.ETUDE_EXECUTION),
+            # Nature inconnue
+        ]
+        for nature, source, cible in cas_interdits:
+            assert transition_autorisee(source, cible, nature=nature) is False
+            with pytest.raises(TransitionInterdite) as exc:
+                valider_transition(source, cible, nature=nature)
+            assert exc.value.code == "TRANSITION_INTERDITE"
+
+        assert transition_autorisee(Etat.SPEC_EN_COURS, Etat.SPEC_PROPOSEE, nature="inconnue") is False
+        with pytest.raises(TransitionInterdite):
+            valider_transition(Etat.SPEC_EN_COURS, Etat.SPEC_PROPOSEE, nature="inconnue")
 
     def test_etat_inconnu_refuse(self) -> None:
         with pytest.raises(TransitionInterdite) as exc:

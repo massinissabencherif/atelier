@@ -12,10 +12,15 @@ from atelier.stockage import empreinte_fichier
 TYPE_COMMANDE_SUPPORTE: bool = "commande" in TYPES_ENTREE
 
 _DOCUMENTS_RACINE: tuple[str, ...] = (
+    "identite.json",
     "commande.json",
     "demande.md",
     "spec.md",
     "plan.json",
+    "plan_etude.json",
+    "plan_etude.md",
+    "rapport.json",
+    "rapport.md",
     "mesures.json",
 )
 
@@ -67,6 +72,7 @@ def inscrire_transition(
         "commande_id": commande_id,
         "depot": depot,
         "titre": commande.get("titre"),
+        "nature": commande.get("nature", "modification"),
         "voie": commande.get("voie"),
         "action": action,
         "etat_precedent": etat_precedent,
@@ -76,6 +82,8 @@ def inscrire_transition(
         "head_sha": commande.get("head_sha"),
         "merge_sha": commande.get("merge_sha"),
     }
+    if commande.get("conversation_id") is not None:
+        donnees["conversation_id"] = commande.get("conversation_id")
     if cle_idempotence is not None:
         donnees["cle_idempotence"] = cle_idempotence
     if details:

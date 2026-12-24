@@ -52,7 +52,21 @@ class TestArchitecteConfinement:
             SETTINGS_INTERDICTION_ENV,
         ]
         settings = json.loads(SETTINGS_INTERDICTION_ENV)
-        assert settings == {"permissions": {"deny": ["Read(//**/.env)", "Read(//**/.env.*)"]}}
+        assert settings == {
+            "permissions": {
+                "deny": [
+                    f"{outil}({motif})"
+                    for outil in ("Read", "Glob", "Grep")
+                    for motif in (
+                        "//**/.env",
+                        "//**/.env.*",
+                        "//**/*.pem",
+                        "//**/*.key",
+                        "//**/.git/**",
+                    )
+                ]
+            }
+        }
 
     def test_faux_claude_echoue_si_options_differentes_section_3(self, env_atelier: dict[str, Any]) -> None:
         """Critère d'acceptation : faux `claude` qui reçoit des options différentes → échec."""

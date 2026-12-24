@@ -10,6 +10,7 @@ from atelier.config import (
 )
 from atelier.erreurs import (
     BailPerdu,
+    CommandeCorrompue,
     CommandeIntrouvable,
     ConfigurationInvalide,
     DemandeInvalide,
@@ -27,13 +28,25 @@ from atelier.erreurs import (
     RevisionPerimee,
     TransitionInterdite,
 )
-from atelier.etats import ETATS_ACTIFS, ETATS_FINAUX, ETATS_INITIAUX, TRANSITIONS, Etat
+from atelier.etats import (
+    ETATS_ACTIFS,
+    ETATS_FINAUX,
+    ETATS_INITIAUX,
+    ETATS_INITIAUX_PAR_NATURE,
+    ETATS_PAR_NATURE,
+    NATURE_DEFAUT,
+    TRANSITIONS,
+    Etat,
+    Nature,
+)
 from atelier import interface
 from atelier.noyau import (
     abandonner,
     accepter,
     attendre_etape,
+    classer,
     commander,
+    commander_analyse,
     corriger_spec,
     etat,
     lancer_fabrication,
@@ -46,6 +59,7 @@ from atelier.noyau import (
 
 __all__ = [
     "BailPerdu",
+    "CommandeCorrompue",
     "CommandeIntrouvable",
     "Config",
     "ConfigurationInvalide",
@@ -54,6 +68,8 @@ __all__ = [
     "ETATS_ACTIFS",
     "ETATS_FINAUX",
     "ETATS_INITIAUX",
+    "ETATS_INITIAUX_PAR_NATURE",
+    "ETATS_PAR_NATURE",
     "ErreurArchitecte",
     "ErreurAtelier",
     "ErreurBranche",
@@ -65,6 +81,8 @@ __all__ = [
     "ErreurVerification",
     "Etat",
     "LimitesDepot",
+    "NATURE_DEFAUT",
+    "Nature",
     "NonImplemente",
     "PlanInvalide",
     "RevisionPerimee",
@@ -76,7 +94,9 @@ __all__ = [
     "attendre_etape",
     "charger_config",
     "charger_depots",
+    "classer",
     "commander",
+    "commander_analyse",
     "corriger_spec",
     "etat",
     "interface",

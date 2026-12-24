@@ -323,16 +323,21 @@ def _tuer_groupe(pid: int) -> None:
         pass
 
 
+_BRANCHE_COMMANDE_DEFAUT = object()
+
+
 def _lancer_ia_delegue(
     *,
     config: Config,
-    depot: DepotDeclare,
+    depot: DepotDeclare | None = None,
     commande_id: str,
     agent: str,
     titre: str,
     chemin_consigne: Path,
     delai_min: int,
     lecture: bool = False,
+    chemin_repo: Path | None = None,
+    depuis: str | None | object = _BRANCHE_COMMANDE_DEFAUT,
     evenement_arret: threading.Event | None = None,
 ) -> tuple[int, str, str]:
     """Exécute `ia-delegue` en sous-processus en surveillant `evenement_arret` (perte de bail)."""
@@ -341,6 +346,21 @@ def _lancer_ia_delegue(
             f"Délégation annulée avant lancement : bail perdu pour {commande_id}",
             details={"commande_id": commande_id},
         )
+
+    if chemin_repo is not None:
+        repo_cible = Path(chemin_repo)
+    elif depot is not None:
+        repo_cible = depot.chemin
+    else:
+        raise ErreurDelegation(
+            "Aucun dépôt ou chemin cible fourni pour lancer ia-delegue",
+            code="DEPOT_DELEGATION_ABSENT",
+            details={"commande_id": commande_id},
+        )
+
+    depuis_eff = (
+        nom_branche_commande(commande_id) if depuis is _BRANCHE_COMMANDE_DEFAUT else depuis
+    )
 
     cmd = [
         config.binaire_ia_delegue,
@@ -352,12 +372,11 @@ def _lancer_ia_delegue(
         "--consigne",
         str(chemin_consigne),
         "--repo",
-        str(depot.chemin),
-        "--depuis",
-        nom_branche_commande(commande_id),
-        "--delai",
-        f"{delai_min}m",
+        str(repo_cible),
     ]
+    if depuis_eff is not None:
+        cmd.extend(["--depuis", str(depuis_eff)])
+    cmd.extend(["--delai", f"{delai_min}m"])
     if lecture:
         cmd.append("--lecture")
 
