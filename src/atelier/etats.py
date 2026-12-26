@@ -67,6 +67,21 @@ ETATS_ACTIFS: frozenset[Etat] = frozenset(
     }
 )
 
+# Partage du temps dans les mesures d'utilité. Tout état non final est dans un des deux ensembles (test dédié).
+ETATS_ATTENTE_MASSI: frozenset[Etat] = frozenset(
+    {
+        Etat.SPEC_PROPOSEE,
+        Etat.EN_ATTENTE,
+        Etat.LIVREE,
+        Etat.ETUDE_PLAN_PROPOSE,
+        Etat.PUSH_EN_ATTENTE,
+        Etat.CONFLIT,
+        Etat.INTERROMPUE,
+        Etat.ECHEC,
+    }
+)
+ETATS_TRAVAIL_FORGE: frozenset[Etat] = ETATS_ACTIFS | frozenset({Etat.ANNULATION_DEMANDEE})
+
 ETATS_COMMUNS: frozenset[Etat] = frozenset(
     {
         Etat.ANNULATION_DEMANDEE,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -11,8 +12,13 @@ from atelier import noyau
 from atelier.config import Config, charger_config
 from atelier.erreurs import ConfigurationInvalide, ErreurAtelier
 from atelier.etats import NATURE_DEFAUT, Etat
-from atelier.mesures import aggreger_mesures, calculer_mesures_commande
-from atelier.stockage import dossier_de_commande, lire_journal
+from atelier.mesures import (
+    aggreger_mesures,
+    agreger_utilite,
+    calculer_mesures_commande,
+    calculer_utilite_commande,
+)
+from atelier.stockage import dossier_de_commande, lire_commande_sans_attendre, lire_journal
 
 VERSION_API = 1
 
@@ -309,23 +315,50 @@ def rapport(cfg: Config | Path | str | None, commande_id: str) -> dict[str, Any]
     return _executer_api(_run)
 
 
+def _mesures_enregistrees(dossier: Path) -> dict[str, Any] | None:
+    """`mesures.json` s'il est exploitable ; None sinon, et les mesures sont recalculées."""
+    enregistrees = _lire_json_si_present(dossier / "mesures.json")
+    if enregistrees is None:
+        return None
+    try:
+        aggreger_mesures([enregistrees])
+    except (ValueError, TypeError, AttributeError):
+        return None
+    return enregistrees
+
+
 def mesures_globales(cfg: Config | Path | str | None = None) -> dict[str, Any]:
-    """Renvoie l'agrégation globale des mesures (médiane, 90e centile, taux d'échec)."""
+    """Mesures d'utilité : agrégat historique, puis par nature, par semaine et commandes récentes.
+
+    Lecture seule. Une commande illisible est comptée dans `illisibles` et n'empêche pas de voir les autres.
+    """
 
     def _run() -> dict[str, Any]:
         config = _resoudre_config(cfg)
-        liste = noyau.etat(None, config=config)
-        assert isinstance(liste, list)
-        toutes: list[dict[str, Any]] = []
-        for cmd in liste:
-            dossier = dossier_de_commande(config.dossier_commandes, str(cmd["id"]))
-            m = _lire_json_si_present(dossier / "mesures.json")
-            if m is None:
-                m = calculer_mesures_commande(
+        maintenant = datetime.now(UTC)
+        racine = Path(config.dossier_commandes)
+        dossiers = sorted(racine.iterdir()) if racine.is_dir() else []
+        anciennes: list[dict[str, Any]] = []
+        utilites: list[dict[str, Any]] = []
+        illisibles = 0
+        for dossier in dossiers:
+            if dossier.name.startswith(".") or not dossier.is_dir():
+                continue
+            try:
+                cmd = lire_commande_sans_attendre(config.dossier_commandes, dossier.name)
+                ancienne = _mesures_enregistrees(dossier) or calculer_mesures_commande(
                     cmd, dossier, depot=config.depots.get(str(cmd["depot"]))
                 )
-            toutes.append(m)
-        return aggreger_mesures(toutes)
+                utilite = calculer_utilite_commande(cmd, dossier, maintenant=maintenant)
+            except (ErreurAtelier, OSError, ValueError, KeyError, TypeError, AttributeError):
+                illisibles += 1
+                continue
+            anciennes.append(ancienne)
+            utilites.append(utilite)
+        return {
+            **aggreger_mesures(anciennes),
+            **agreger_utilite(utilites, maintenant=maintenant, illisibles=illisibles),
+        }
 
     return _executer_api(_run)
 

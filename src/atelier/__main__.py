@@ -14,6 +14,7 @@ from atelier.interface import (
     VERSION_API,
     commande as interface_commande,
     commandes as interface_commandes,
+    mesures_globales,
     prochaine_action_massi,
 )
 from atelier.noyau import (
@@ -92,6 +93,8 @@ def _construire_parseur() -> argparse.ArgumentParser:
 
     p_etat = sous.add_parser("etat", parents=[commun_sous], help="Consulter l'état des commandes")
     p_etat.add_argument("id", nargs="?", default=None, help="Identifiant d'une commande")
+
+    sous.add_parser("mesures", parents=[commun_sous], help="Mesurer l'utilité de l'Atelier")
 
     p_val = sous.add_parser("valider-spec", parents=[commun_sous], help="Valider une spécification proposée")
     p_val.add_argument("id", help="Identifiant de la commande")
@@ -283,6 +286,32 @@ def _afficher_liste_lisible(commandes: list[dict[str, Any]]) -> str:
     return "\n".join(lignes)
 
 
+def _duree(secondes: float | None) -> str:
+    if secondes is None:
+        return "inconnu"
+    minutes, s = divmod(round(secondes), 60)
+    heures, m = divmod(minutes, 60)
+    if heures:
+        return f"{heures} h {m:02d}"
+    return f"{m} min {s:02d} s" if m else f"{s} s"
+
+
+def _afficher_mesures(mesures: dict[str, Any]) -> str:
+    lignes: list[str] = []
+    for nature, b in mesures["par_nature"].items():
+        if not b["total"]:
+            continue
+        lignes.append(
+            f"{nature} : {b['terminees']} terminée(s), {b['echecs']} en échec, {b['en_cours']} en cours"
+            + (f", {b['abandonnees']} abandonnée(s)" if b["abandonnees"] else "")
+            + " ; "
+            f"durée médiane {_duree(b['duree_mediane_s'])}, dont {_duree(b['massi_mediane_s'])} à attendre Massi"
+        )
+    if mesures["illisibles"]:
+        lignes.append(f"{mesures['illisibles']} commande(s) illisible(s), non comptée(s).")
+    return "\n".join(lignes) or "Aucune commande à mesurer."
+
+
 def _imprimer_json(charge: dict[str, Any]) -> None:
     print(json.dumps(charge, ensure_ascii=False, indent=2, sort_keys=True))
 
@@ -337,6 +366,16 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 return 0
             resultat = etat(args.id, config=cfg)
+        elif sc == "mesures":
+            rep = mesures_globales(cfg)
+            if format_json:
+                _imprimer_json({"schema_version": SCHEMA_API_VERSION, **rep})
+                return 0 if rep["ok"] else 1
+            if not rep["ok"]:
+                print(f"Erreur [{rep['erreur']['code']}] : {rep['erreur']['message']}", file=sys.stderr)
+                return 1
+            print(_afficher_mesures(rep["donnees"]))
+            return 0
         elif sc == "valider-spec":
             resultat = valider_spec(
                 args.id,

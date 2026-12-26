@@ -5,24 +5,29 @@ from __future__ import annotations
 import json
 import math
 import platform
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from atelier.config import DepotDeclare
+from atelier.etats import ETATS_ATTENTE_MASSI, ETATS_TRAVAIL_FORGE, NATURE_DEFAUT, Etat, Nature
 from atelier.stockage import horodatage_iso, lire_journal
 
 SCHEMA_MESURES_VERSION = 1
 VERSION_ATELIER = "0.1.0"
+_PARIS = ZoneInfo("Europe/Paris")
 
 
 def _parse_ts(valeur: Any) -> datetime | None:
+    """Horodatage ISO, ou None. Sans fuseau, il est lu à l'heure de Paris."""
     if not isinstance(valeur, str) or not valeur.strip():
         return None
     try:
-        return datetime.fromisoformat(valeur)
+        instant = datetime.fromisoformat(valeur)
     except ValueError:
         return None
+    return instant if instant.tzinfo is not None else instant.replace(tzinfo=_PARIS)
 
 
 def _jetons_cumules_passes(dossier_commande: Path) -> dict[str, int]:
@@ -243,4 +248,155 @@ def aggreger_mesures(liste_mesures: list[dict[str, Any]]) -> dict[str, Any]:
             e: centile(vals, 90.0) for e, vals in sorted(par_etat.items())
         },
         "jetons_par_agent_total": jetons_totaux,
+    }
+
+
+# --- Utilité (contrat affiché par le Trône) ---
+
+SCHEMA_UTILITE_VERSION = 2
+NB_SEMAINES = 8
+NB_RECENTES = 20
+_ETATS_REUSSIS = frozenset({Etat.ACCEPTEE.value, Etat.RAPPORT_PRET.value})
+_VALEURS_MASSI = frozenset(e.value for e in ETATS_ATTENTE_MASSI)
+_VALEURS_FORGE = frozenset(e.value for e in ETATS_TRAVAIL_FORGE)
+
+
+def _entier_positif(valeur: Any) -> bool:
+    return isinstance(valeur, int) and not isinstance(valeur, bool) and valeur >= 0
+
+
+def _jetons_par_agent(dossier: Path, nature: str) -> dict[str, int]:
+    """Jetons connus de la commande ; dictionnaire vide si rien n'a été relevé."""
+    if nature == Nature.MODIFICATION.value:
+        return {a: n for a, n in _jetons_cumules_passes(dossier).items() if n > 0}
+    source = "analyse/collecte.json" if nature == Nature.ANALYSE.value else "etude/fabrication.json"
+    try:
+        releves = json.loads((dossier / source).read_text(encoding="utf-8")).get("jetons_par_agent")
+    except (OSError, json.JSONDecodeError, AttributeError):
+        return {}
+    if not isinstance(releves, dict):
+        return {}
+    return {str(a): n for a, n in releves.items() if _entier_positif(n) and n > 0}
+
+
+def calculer_utilite_commande(
+    commande: dict[str, Any], dossier: Path, *, maintenant: datetime
+) -> dict[str, Any]:
+    """Temps de Massi et de la Forge pour une commande.
+
+    L'état courant court jusqu'à `maintenant`, sauf s'il est final ou en échec : un échec laissé de côté n'est pas
+    une attente. Un échec suivi d'un nouvel essai, lui, a bien attendu Massi. Un intervalle dont une borne n'a pas
+    d'horodatage n'est attribué à personne.
+    """
+    historique = [
+        (str(e.get("etat", "")), _parse_ts(e.get("ts"))) for e in commande.get("historique_etats") or []
+    ]
+    etat = str(commande.get("etat", ""))
+    nature = str(commande.get("nature") or NATURE_DEFAUT.value)
+    massi_s = forge_s = None
+    if any(ts is not None for _, ts in historique):
+        fin_courante = None if historique[-1][0] == Etat.ECHEC.value else maintenant
+        fins = [ts for _, ts in historique[1:]] + [fin_courante]
+        durees = [
+            (nom, max(0.0, (fin - debut).total_seconds()))
+            for (nom, debut), fin in zip(historique, fins)
+            if debut is not None and fin is not None
+        ]
+        massi_s = round(sum(d for nom, d in durees if nom in _VALEURS_MASSI), 3)
+        forge_s = round(sum(d for nom, d in durees if nom in _VALEURS_FORGE), 3)
+    jetons = _jetons_par_agent(dossier, nature)
+    return {
+        "id": str(commande["id"]),
+        "titre": str(commande.get("titre") or ""),
+        "depot": str(commande.get("depot") or ""),
+        "nature": nature,
+        "voie": str(commande.get("voie") or ""),
+        "etat": etat,
+        "cree_le": commande.get("cree_le"),
+        "duree_totale_s": None if massi_s is None else round(massi_s + forge_s, 3),
+        "massi_s": massi_s,
+        "forge_s": forge_s,
+        "passes": int(commande.get("passes_count") or 0),
+        "renvois": len(commande.get("remarques_renvoi") or []),
+        "jetons": sum(jetons.values()) if jetons else None,
+        "jetons_par_agent": jetons,
+        "dernier_changement": historique[-1][1] if historique else None,
+    }
+
+
+def _taux(partie: int, total: int) -> float | None:
+    return round(partie / total, 4) if total else None
+
+
+def _bloc_nature(lot: list[dict[str, Any]]) -> dict[str, Any]:
+    """Une commande en cours ne compte ni dans les taux ni dans les médianes ; une abandonnée non plus."""
+    terminees = [u for u in lot if u["etat"] in _ETATS_REUSSIS]
+    echecs = [u for u in lot if u["etat"] == Etat.ECHEC.value]
+    abandonnees = [u for u in lot if u["etat"] == Etat.ABANDONNEE.value]
+    acceptees = [u for u in lot if u["etat"] == Etat.ACCEPTEE.value]
+    jetons: dict[str, int] = {}
+    for u in lot:
+        for agent, n in u["jetons_par_agent"].items():
+            jetons[agent] = jetons.get(agent, 0) + n
+
+    def _centile(cle: str, p: float) -> float | None:
+        return centile([u[cle] for u in terminees if u[cle] is not None], p)
+
+    return {
+        "total": len(lot),
+        "terminees": len(terminees),
+        "en_cours": len(lot) - len(terminees) - len(echecs) - len(abandonnees),
+        "echecs": len(echecs),
+        "abandonnees": len(abandonnees),
+        "taux_echec": _taux(len(echecs), len(terminees) + len(echecs)),
+        "taux_premier_passage": _taux(sum(u["passes"] == 1 for u in acceptees), len(acceptees)),
+        "duree_mediane_s": _centile("duree_totale_s", 50.0),
+        "duree_p90_s": _centile("duree_totale_s", 90.0),
+        "massi_mediane_s": _centile("massi_s", 50.0),
+        "forge_mediane_s": _centile("forge_s", 50.0),
+        "renvois": sum(u["renvois"] for u in lot),
+        "jetons_par_agent": jetons,
+    }
+
+
+def _cle_semaine(instant: datetime) -> str:
+    annee, semaine, _ = instant.astimezone(_PARIS).isocalendar()
+    return f"{annee}-W{semaine:02d}"
+
+
+def _semaines(utilites: list[dict[str, Any]], maintenant: datetime) -> list[dict[str, Any]]:
+    jour = maintenant.astimezone(_PARIS)
+    par_semaine = {
+        cle: {"semaine": cle, "terminees": 0, "echecs": 0, "massi_s": 0.0}
+        for cle in (_cle_semaine(jour - timedelta(weeks=i)) for i in reversed(range(NB_SEMAINES)))
+    }
+    for u in utilites:
+        reussie = u["etat"] in _ETATS_REUSSIS
+        if not (reussie or u["etat"] == Etat.ECHEC.value) or u["dernier_changement"] is None:
+            continue
+        ligne = par_semaine.get(_cle_semaine(u["dernier_changement"]))
+        if ligne is not None:
+            ligne["terminees" if reussie else "echecs"] += 1
+            if reussie:
+                ligne["massi_s"] = round(ligne["massi_s"] + (u["massi_s"] or 0.0), 3)
+    return list(par_semaine.values())
+
+
+def agreger_utilite(
+    utilites: list[dict[str, Any]], *, maintenant: datetime, illisibles: int = 0
+) -> dict[str, Any]:
+    """Agrégat affiché par le Trône : par nature, par semaine, et les commandes récentes."""
+    internes = ("jetons_par_agent", "dernier_changement")
+    ancien = datetime.min.replace(tzinfo=UTC)
+    recentes = sorted(utilites, key=lambda u: (_parse_ts(u["cree_le"]) or ancien, u["id"]), reverse=True)
+    return {
+        "schema_version": SCHEMA_UTILITE_VERSION,
+        "illisibles": illisibles,
+        "par_nature": {
+            n.value: _bloc_nature([u for u in utilites if u["nature"] == n.value]) for n in Nature
+        },
+        "semaines": _semaines(utilites, maintenant),
+        "recentes": [
+            {c: v for c, v in u.items() if c not in internes} for u in recentes[:NB_RECENTES]
+        ],
     }

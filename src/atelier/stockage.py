@@ -628,6 +628,11 @@ def lire_commande(dossier_commandes: Path, commande_id: str) -> dict[str, Any]:
         return _lire_commande_sans_verrou(dossier, commande_id)
 
 
+def lire_commande_sans_attendre(dossier_commandes: Path, commande_id: str) -> dict[str, Any]:
+    """Lecture seule : ni verrou ni fichier créé. `commande.json` est toujours remplacé d'un bloc, donc lu entier."""
+    return _lire_commande_sans_verrou(dossier_de_commande(dossier_commandes, commande_id), commande_id)
+
+
 def lister_commandes(dossier_commandes: Path) -> list[dict[str, Any]]:
     racine = Path(dossier_commandes)
     if not racine.is_dir():
