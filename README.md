@@ -116,7 +116,7 @@ Le premier paramètre `cfg` accepte un objet `atelier.Config`, un chemin (`Path`
   - `livraison` (dernière carte `livraison.json` ou `None`), `rapport_json` (`rapport.json` ou `None`), `rapport_markdown` (`rapport.md` ou `None`)
   - `mesures` (`mesures.json` ou calcul à la volée), `journal` (`journal.jsonl`)
 - `rapport(cfg, commande_id)` : renvoie `donnees` = `{"markdown": str, "json": dict}` pour une analyse ou une étude dont le rapport est produit.
-- `mesures_globales(cfg)` : agrégation globale (`total`, `taux_echec`, `taux_accepte_premier_passage`, `duree_totale_mediane_s`, `duree_totale_p90_s`, `duree_par_etat_mediane_s`, `duree_par_etat_p90_s`, `jetons_par_agent_total`).
+- `mesures_globales(cfg)` : agrégation globale (`total`, `taux_echec`, `taux_accepte_premier_passage`, `duree_totale_mediane_s`, `duree_totale_p90_s`, `duree_par_etat_mediane_s`, `duree_par_etat_p90_s`, `jetons_par_agent_total`), complétée depuis la version 2 par `par_nature` (modification, analyse, étude), `semaines` (8 dernières, heure de Paris), `recentes` (20) et `illisibles`. Le temps « Massi » est celui des états qui attendent un geste de sa part (`ETATS_ATTENTE_MASSI`), pas un temps de travail ; une valeur inconnue vaut `null`.
 
 ### Actions
 
@@ -144,6 +144,7 @@ atelier commander --depot trone --titre "Zone Commandes" --texte "..." [--rapide
 atelier analyser --question "..." (--depot D [--chemin C ...] | --document P) [--agent A ...] [--attendre] [--json]
 atelier etudier --depot trone --question "..." [--conversation-id ID] [--cle-idempotence CLE] [--attendre] [--json]
 atelier etat [id] [--json]
+atelier mesures [--json]
 atelier valider-spec <id> [--revision N] [--cle-idempotence CLE] [--json]
 atelier corriger-spec <id> --remarque "..." [--attendre] [--json]
 atelier valider-plan-etude <id> [--revision N] [--cle-idempotence CLE] [--attendre] [--json]
